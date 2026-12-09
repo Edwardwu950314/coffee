@@ -146,9 +146,18 @@ def plot_curves(history, save_path):
     plt.close(fig)
 
 
-def write_report(path, class_names, results):
-    """把每個資料集（val/test）的整體指標與每類 precision/recall/F1 寫成文字報告。"""
+def describe_model(args):
+    """這次訓練的是哪個模型：代號（對得上 models/<method>_<代號>/）與顯示名稱，寫進 config.json / timing.json / report.txt。"""
+    names = {"resnet18": "ResNet18", "resnet50": "ResNet50", "efficientnet_b0": "EfficientNet-B0", "convnext_tiny": "ConvNeXt-Tiny"}
+    variant = args.deploy_name or ("(not deployed)" if args.no_deploy else "default")  # default = 這次會蓋掉 models/<method>/best.pth
+    return {"variant": variant, "model_label": names.get(args.arch, args.arch) + ("＋動態增強" if args.dynamic_aug else "")}
+
+
+def write_report(path, class_names, results, model_line=None):
+    """把每個資料集（val/test）的整體指標與每類 precision/recall/F1 寫成文字報告；model_line 會寫在最上面，標明是哪個模型的紀錄。"""
     with open(path, "w", encoding="utf-8") as f:
+        if model_line:
+            f.write(f"model: {model_line}\n\n")
         for split, (loss, cm) in results.items():
             m = metrics_from_cm(cm)
             f.write(f"===== {split} =====\n")
@@ -261,9 +270,12 @@ def main():
     # 每次訓練都存到獨立的資料夾，不會覆蓋上一次的結果，方便比較不同實驗
     out_dir = args.out_dir or PROJECT_ROOT / "runs" / args.method / datetime.now().strftime("%Y%m%d-%H%M%S")
     out_dir.mkdir(parents=True, exist_ok=True)
+    model_info = describe_model(args)
+    model_line = f"{model_info['model_label']}  (variant={model_info['variant']}, arch={args.arch}, dynamic_aug={args.dynamic_aug}, method={args.method})"
     with open(out_dir / "config.json", "w", encoding="utf-8") as f:
-        json.dump({k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}, f, indent=2)
+        json.dump({**{k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}, **model_info}, f, indent=2, ensure_ascii=False)
 
+    print(f"Model: {model_line}")
     print(f"Training [{args.method}] on {num_classes} classes {class_names} using {device}")
     print(f"train={len(splits['train'])}  val={len(splits['val'])}  test={len(splits['test'])}")
     print(f"Outputs: {out_dir}")
@@ -369,7 +381,7 @@ def main():
         plot_confusion_matrix(cm, class_names, out_dir / f"confusion_matrix_{split}.png",
                               f"Confusion Matrix ({split}, epoch {best_epoch})")
     report_path = out_dir / "report.txt"
-    write_report(report_path, class_names, results)
+    write_report(report_path, class_names, results, model_line)
 
     # 列出 val / test 所有判錯的照片（含每張的壞豆信心度）
     error_texts = {}
@@ -398,7 +410,7 @@ def main():
     print(f"Saved report:  {report_path}")
     elapsed = time.perf_counter() - start_time
     with open(out_dir / "timing.json", "w", encoding="utf-8") as f:
-        json.dump({"total_seconds": round(elapsed, 1), "best_epoch": best_epoch, "epochs_run": epoch}, f, indent=2)
+        json.dump({**model_info, "total_seconds": round(elapsed, 1), "best_epoch": best_epoch, "epochs_run": epoch}, f, indent=2, ensure_ascii=False)
     print(f"Elapsed: {elapsed / 60:.1f} min  (saved to {out_dir / 'timing.json'})")
 
 
