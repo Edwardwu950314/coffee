@@ -7,10 +7,12 @@ bean_classifier.py 啟動時會呼叫 start_web_ui()，在背景提供：
   /stream        MJPEG 即時影像
   /api/state     目前狀態（JSON，畫面每 0.5 秒輪詢一次）
   /thumb/<seq>   某筆辨識紀錄的豆子縮圖
-  POST /api/...  method / pause / save / reset / threshold
+  /api/summary   各處理法 / 模型的累計數據統整（app 有提供 summary() 才有內容）
+  POST /api/...  method / model / pause / save / reset / threshold
 
 Orin 螢幕開瀏覽器連 http://localhost:8000；手機或筆電連 http://<Orin 的 IP>:8000。
 本模組不 import bean_classifier（避免循環），所需功能都由 controls 物件提供。
+選模型（select_model）與統整（summary）是選用功能：app 沒提供時，網頁會自動隱藏對應的按鈕。
 相容 Python 3.6。
 """
 
@@ -46,13 +48,27 @@ class Stats:
         self.recent = deque(maxlen=RECENT_LIMIT)
         self.times = deque()
         self.seq = 0
+        self.p_sum = 0.0   # 已定案的豆子的壞豆機率加總（算平均用）
+        self.p_n = 0
+        self.lat_sum = 0.0  # 推論時間加總（毫秒）與次數（算平均用）
+        self.lat_n = 0
 
     def reset(self):
         with self._lock:
             self._clear()
 
-    def add(self, bean_id, result, p_bad, image=None, elapsed_ms=None, note=""):
-        """image 是 PIL 方形豆子圖（可為 None）。"""
+    def total(self):
+        with self._lock:
+            return self.good + self.bad
+
+    def add_latency(self, ms, n=1):
+        """記錄 n 次推論、平均每次 ms 毫秒（網頁統整用）。"""
+        with self._lock:
+            self.lat_sum += ms * n
+            self.lat_n += n
+
+    def add(self, bean_id, result, p_bad, image=None, elapsed_ms=None, note="", model=""):
+        """image 是 PIL 方形豆子圖（可為 None）。model 是這筆辨識用的模型代號（網頁紀錄上會標出來）。"""
         thumb = None
         if image is not None:
             try:
@@ -72,9 +88,15 @@ class Stats:
                 self.not_found += 1
             elif note == "error":
                 self.errors += 1
+            if not note and p_bad is not None:
+                self.p_sum += p_bad
+                self.p_n += 1
+            if elapsed_ms is not None:
+                self.lat_sum += elapsed_ms
+                self.lat_n += 1
             self.times.append(now)
             self.recent.appendleft({"seq": self.seq, "bean_id": bean_id, "result": result, "p_bad": p_bad,
-                                    "ms": elapsed_ms, "note": note, "time": now, "thumb": thumb})
+                                    "ms": elapsed_ms, "note": note, "time": now, "thumb": thumb, "model": model})
 
     def thumb(self, seq):
         with self._lock:
@@ -94,8 +116,12 @@ class Stats:
                 "bad_rate": (self.bad / total) if total else 0.0,
                 "per_minute": len(self.times) * 60.0 / RATE_WINDOW_S,
                 "not_found": self.not_found, "errors": self.errors,
+                "p_sum": self.p_sum, "p_n": self.p_n, "lat_sum": self.lat_sum, "lat_n": self.lat_n,
+                "avg_p_bad": (self.p_sum / self.p_n) if self.p_n else None,
+                "avg_ms": (self.lat_sum / self.lat_n) if self.lat_n else None,
                 "recent": [{"seq": r["seq"], "bean_id": r["bean_id"], "result": r["result"], "p_bad": r["p_bad"],
-                            "ms": r["ms"], "note": r["note"], "time": r["time"], "has_thumb": r["thumb"] is not None}
+                            "ms": r["ms"], "note": r["note"], "time": r["time"], "has_thumb": r["thumb"] is not None,
+                            "model": r["model"]}
                            for r in self.recent],
             }
 
@@ -106,7 +132,7 @@ class _Server(ThreadingMixIn, HTTPServer):
 
 
 def _make_handler(app):
-    """app 需提供：stats、frame()、state_info()、handle_key(key)、set_threshold(v)。"""
+    """app 需提供：stats、frame()、state_info()、handle_key(key)、set_threshold(v)。選用：select_model(method, variant)、summary()。"""
 
     class Handler(BaseHTTPRequestHandler):
         def log_message(self, *args):  # 不要把每個請求都印到終端機
@@ -134,6 +160,9 @@ def _make_handler(app):
                 state["stats"] = app.stats.snapshot()
                 state["server_time"] = time.time()
                 self._json(state)
+            elif path == "/api/summary":
+                summary = getattr(app, "summary", None)
+                self._json(summary() if summary else {"available": False})
             elif path.startswith("/thumb/"):
                 try:
                     data = app.stats.thumb(int(path[len("/thumb/"):]))
@@ -180,6 +209,12 @@ def _make_handler(app):
                     return self._json({"ok": False, "error": "unknown method"}, 400)
                 # 載入模型要幾秒，丟到背景去做，畫面用 state 裡的 loading 顯示進度
                 threading.Thread(target=app.handle_key, args=(key,), daemon=True).start()
+            elif path == "/api/model":
+                select = getattr(app, "select_model", None)
+                if select is None:
+                    return self._json({"ok": False, "error": "not supported"}, 400)
+                # 同 /api/method：載入模型要幾秒，丟到背景做
+                threading.Thread(target=select, args=(body.get("method"), body.get("variant")), daemon=True).start()
             elif path == "/api/pause":
                 app.handle_key(" ")
             elif path == "/api/save":
@@ -273,6 +308,25 @@ button:focus-visible,input:focus-visible{outline:3px solid #7cb7ff;outline-offse
   padding:10px 18px;border-radius:10px;opacity:0;transition:opacity .2s;pointer-events:none}
 #toast.show{opacity:1}
 .offline{display:none;background:var(--bad);color:#fff;text-align:center;padding:8px;font-weight:600}
+.hbtn{min-height:40px;padding:6px 14px;font-size:14px}
+.models{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:8px}
+.item .m{padding:0 8px 6px;font-size:12px;color:var(--muted);text-align:center}
+.modal{display:none;position:fixed;inset:0;background:rgba(0,0,0,.72);z-index:10;justify-content:center;align-items:flex-start;overflow:auto;padding:24px 12px}
+.modal.open{display:flex}
+.sheet{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px;width:min(1040px,100%)}
+.sheet-head{display:flex;justify-content:space-between;align-items:center;gap:12px}
+.sheet h3{margin:20px 0 8px;font-size:14px;font-weight:600;color:var(--muted);letter-spacing:.08em}
+.kpis{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;margin-top:12px}
+.kpi{background:var(--panel2);border-radius:10px;padding:10px;text-align:center}
+.kpi b{display:block;font-size:24px;font-variant-numeric:tabular-nums}
+.kpi span{font-size:13px;color:var(--muted)}
+.tw{overflow-x:auto}
+table{border-collapse:collapse;width:100%;font-size:14px;font-variant-numeric:tabular-nums}
+th,td{padding:6px 10px;border-bottom:1px solid var(--line);text-align:right;white-space:nowrap}
+th{color:var(--muted);font-weight:600}
+th.l,td.l{text-align:left}
+tr.cur td{background:rgba(200,145,90,.2)}
+.note{font-size:13px;color:var(--muted);margin-top:8px;line-height:1.6}
 </style>
 </head>
 <body>
@@ -284,6 +338,7 @@ button:focus-visible,input:focus-visible{outline:3px solid #7cb7ff;outline-offse
     <span class="light"><i class="dot" id="l-ard"></i>Arduino</span>
     <span class="light"><i class="dot" id="l-model"></i><span id="l-model-t">模型</span></span>
   </div>
+  <button class="hbtn" id="b-summary" style="display:none" aria-haspopup="dialog">📊 統整</button>
 </header>
 <main>
   <section class="panel">
@@ -297,7 +352,7 @@ button:focus-visible,input:focus-visible{outline:3px solid #7cb7ff;outline-offse
 
   <div class="stack">
     <section class="panel">
-      <h2>統計（目前處理法：<span id="stat-m">—</span>）</h2>
+      <h2>統計（目前：<span id="stat-m">—</span>）</h2>
       <div class="counts">
         <div class="count good"><div class="n" id="n-good">0</div><div class="l">好豆 GOOD</div></div>
         <div class="count bad"><div class="n" id="n-bad">0</div><div class="l">壞豆 BAD</div></div>
@@ -314,6 +369,12 @@ button:focus-visible,input:focus-visible{outline:3px solid #7cb7ff;outline-offse
         <button data-m="sun">日曬</button>
         <button data-m="honey">蜜處理</button>
       </div>
+    </section>
+
+    <section class="panel" id="model-panel" style="display:none">
+      <h2>模型（目前：<span id="model-now">—</span>）</h2>
+      <div class="models" id="models" role="group" aria-label="模型"></div>
+      <div class="hint">切換後畫面上的豆子會重新辨識；各模型的統計分開累計，按右上角「📊 統整」可以比較。</div>
     </section>
 
     <section class="panel">
@@ -341,12 +402,21 @@ button:focus-visible,input:focus-visible{outline:3px solid #7cb7ff;outline-offse
     <div class="log" id="log"><div class="empty">尚無紀錄</div></div>
   </section>
 </main>
+<div class="modal" id="sum" role="dialog" aria-modal="true" aria-labelledby="sum-title">
+  <div class="sheet">
+    <div class="sheet-head">
+      <h2 id="sum-title" style="margin:0;font-size:18px;color:var(--text)">📊 數據統整</h2>
+      <button class="hbtn" id="sum-close">✕ 關閉</button>
+    </div>
+    <div id="sum-body"><div class="empty">載入中…</div></div>
+  </div>
+</div>
 <div id="toast" role="status"></div>
 
 <script>
 const $ = id => document.getElementById(id);
 const NAMES = {water:"水洗", sun:"日曬", honey:"蜜處理"};
-let thDragging = false, lastSeq = "", fails = 0, curMethod = "";
+let thDragging = false, lastSeq = "", fails = 0, curMethod = "", modelSig = "", variantShort = {}, sumTimer = null, sumLast = "";
 
 function toast(msg){ const t=$("toast"); t.textContent=msg; t.classList.add("show"); clearTimeout(toast.h); toast.h=setTimeout(()=>t.classList.remove("show"),1800); }
 async function post(path, body){
@@ -370,8 +440,28 @@ function render(s){
   light("l-cam", s.camera_ok ? "on" : "");
   light("l-ard", s.arduino_ok ? "on" : "");
   light("l-model", s.loading ? "wait" : "on");
-  $("l-model-t").textContent = s.loading ? "模型載入中…" : "模型 " + (NAMES[s.method]||s.method);
-  $("badge").textContent = (NAMES[s.method]||s.method) + (s.paused ? "　⏸ 已暫停" : "") + (s.loading ? "　載入中…" : "");
+  const mname = NAMES[s.method] || s.method;
+  const fullName = mname + (s.model_label ? "　" + s.model_label : "");
+  $("l-model-t").textContent = s.loading ? "模型載入中…" : "模型 " + fullName;
+  $("badge").textContent = fullName + (s.paused ? "　⏸ 已暫停" : "") + (s.loading ? "　載入中…" : "");
+  $("b-summary").style.display = s.has_summary ? "" : "none";
+
+  const vs = s.variants ? s.variants[s.method] : null;  // 這個處理法可選的模型（app 沒提供就不顯示選單）
+  $("model-panel").style.display = vs ? "" : "none";
+  if(s.variants) Object.values(s.variants).forEach(list => list.forEach(v => { variantShort[v.key] = v.short; }));
+  if(vs){
+    const sig = s.method + "|" + vs.map(v => v.key).join(",");
+    if(sig !== modelSig){
+      modelSig = sig;
+      $("models").innerHTML = vs.map(v => '<button data-v="' + v.key + '">' + v.label + "</button>").join("");
+      document.querySelectorAll("[data-v]").forEach(b => b.onclick = async () => {
+        await post("/api/model", {method: curMethod, variant: b.dataset.v});
+        toast("切換模型：" + b.textContent);
+      });
+    }
+    document.querySelectorAll("[data-v]").forEach(b => { b.classList.toggle("active", b.dataset.v === s.variant); b.disabled = !!s.loading; });
+    $("model-now").textContent = s.model_label || s.variant;
+  }
 
   document.querySelectorAll("[data-m]").forEach(b=>{
     b.classList.toggle("active", b.dataset.m === s.method);
@@ -380,11 +470,11 @@ function render(s){
     b.textContent = NAMES[b.dataset.m] + (n == null ? "" : "（" + n + "）");
   });
   curMethod = s.method;
-  $("stat-m").textContent = NAMES[s.method] || s.method;
+  $("stat-m").textContent = fullName;
   $("b-pause").textContent = s.paused ? "▶ 繼續畫面" : "⏸ 暫停畫面";
   if(!thDragging){ $("th").value = s.threshold; $("th-v").textContent = s.threshold.toFixed(2); }
 
-  const top = s.method + ":" + (st.recent.length ? st.recent[0].seq : 0);  // 換處理法時紀錄也要重畫
+  const top = s.method + ":" + (s.variant || "") + ":" + (st.recent.length ? st.recent[0].seq : 0);  // 換處理法 / 模型時紀錄也要重畫
   if(top !== lastSeq){
     lastSeq = top;
     const log = $("log");
@@ -393,7 +483,8 @@ function render(s){
       const img = r.has_thumb ? `<img src="/thumb/${r.seq}" alt="豆子 ${r.bean_id}">`
         : `<div class="noimg">${r.note==="not_found"?"畫面找不到豆子":"無影像"}</div>`;
       const p = r.p_bad==null ? "" : Math.round(r.p_bad*100)+"%";
-      return `<div class="item ${r.result}">${img}<div class="t"><span>#${r.bean_id}</span><span class="r">${r.result}</span><span>${p}</span></div></div>`;
+      const m = r.model ? `<div class="m" title="${r.model}">${variantShort[r.model] || r.model}</div>` : "";
+      return `<div class="item ${r.result}">${img}<div class="t"><span>#${r.bean_id}</span><span class="r">${r.result}</span><span>${p}</span></div>${m}</div>`;
     }).join("");
   }
 }
@@ -408,10 +499,60 @@ async function poll(){
   setTimeout(poll, 500);
 }
 
+const pct = x => x == null ? "—" : (Math.round(x * 1000) / 10) + "%";
+const num = (x, d) => x == null ? "—" : x.toFixed(d);
+function dur(sec){ const m = Math.floor(sec / 60); return m >= 60 ? Math.floor(m / 60) + " 時 " + (m % 60) + " 分" : m + " 分 " + Math.floor(sec % 60) + " 秒"; }
+function kpi(label, value){ return '<div class="kpi"><b>' + value + "</b><span>" + label + "</span></div>"; }
+function tbl(head, rows, left){
+  const cls = i => i < left ? ' class="l"' : "";
+  return '<div class="tw"><table><thead><tr>' + head.map((h, i) => "<th" + cls(i) + ">" + h + "</th>").join("") + "</tr></thead><tbody>" +
+    rows.map(r => '<tr class="' + (r.cur ? "cur" : "") + '">' + r.c.map((c, i) => "<td" + cls(i) + ">" + c + "</td>").join("") + "</tr>").join("") +
+    "</tbody></table></div>";
+}
+function renderSummary(d){
+  if(d.available === false){ $("sum-body").innerHTML = '<div class="empty">這個版本沒有統整功能</div>'; return; }
+  const key = JSON.stringify(d);
+  if(key === sumLast) return;  // 沒有變化就不重畫，避免閃爍
+  sumLast = key;
+  const t = d.totals, usage = d.rows.length > 0;
+  let h = '<div class="kpis">' + kpi("執行時間", dur(d.uptime_s)) + kpi("總顆數", t.total) + kpi("好豆", t.good) + kpi("壞豆", t.bad) +
+    kpi("壞豆率", pct(t.bad_rate)) + kpi("目前模型", (NAMES[d.current.method] || d.current.method) + "<br>" + d.current.label) + "</div>";
+  h += "<h3>各處理法 × 模型（本次執行累計）</h3>";
+  if(usage){
+    h += tbl(["處理法", "模型", "顆數", "好豆", "壞豆", "壞豆率", "平均壞豆機率", "平均推論 ms/張"],
+      d.rows.map(r => ({cur: r.current, c: [NAMES[r.method] || r.method, r.label, r.total, r.good, r.bad, pct(r.bad_rate), pct(r.avg_p_bad), num(r.avg_ms, 1)]})), 2);
+    h += "<h3>依處理法合計</h3>" + tbl(["處理法", "顆數", "好豆", "壞豆", "壞豆率", "平均壞豆機率"],
+      d.by_method.map(r => ({c: [NAMES[r.method] || r.method, r.total, r.good, r.bad, pct(r.bad_rate), pct(r.avg_p_bad)]})), 1);
+    h += "<h3>依模型合計（跨處理法）</h3>" + tbl(["模型", "顆數", "好豆", "壞豆", "壞豆率", "平均壞豆機率", "平均推論 ms/張"],
+      d.by_variant.map(r => ({c: [r.label, r.total, r.good, r.bad, pct(r.bad_rate), pct(r.avg_p_bad), num(r.avg_ms, 1)]})), 1);
+    h += '<div class="note">這裡只統計「已定案」的豆子（每顆累積足夠次數辨識後才計入）。不同模型看的不一定是同一批豆子，差異僅供參考；要公平比較請看下面的離線測試成績。</div>';
+  }else{
+    h += '<div class="empty">還沒有豆子定案，有資料後這裡會出現各模型的累計數據。</div>';
+  }
+  if(d.benchmark && d.benchmark.length){
+    h += "<h3>離線測試成績（固定的 test 集，不是本次執行）</h3>";
+    h += tbl(["處理法", "模型", "訓練資料", "test acc", "test F1", "漏抓", "誤判", "動態測試 acc", "動態測試漏抓", "best epoch", "訓練(分)"],
+      d.benchmark.map(r => ({cur: r.current, c: [NAMES[r.method] || r.method, r.label, r.new_crop ? "新裁切" : "舊裁切", pct(r.test_acc), num(r.test_f1, 3),
+        r.missed, r.false_alarm, pct(r.degraded_acc), r.degraded_missed, r.best_epoch + "/" + r.epochs_run, r.train_min == null ? "—" : r.train_min]})), 3);
+    h += '<div class="note">test 只有約 150～200 張，差 1～2 張不算有意義。漏抓＝壞豆被判成好豆；誤判＝好豆被判成壞豆。動態測試＝降到 0.25 倍再放大＋水平動態模糊＋JPEG 壓縮，只是近似，且對有動態增強的模型有利。' +
+      (d.latency_ms ? "　單張推論時間（" + d.gpu + "）：" + Object.keys(d.latency_ms).map(k => k + " " + d.latency_ms[k] + " ms").join("、") + "。" : "") + "</div>";
+  }
+  $("sum-body").innerHTML = h;
+}
+async function loadSummary(){
+  try{ const r = await fetch("/api/summary", {cache: "no-store"}); renderSummary(await r.json()); }catch(e){}
+}
+function openSummary(){ sumLast = ""; $("sum").classList.add("open"); loadSummary(); sumTimer = setInterval(loadSummary, 1000); $("sum-close").focus(); }
+function closeSummary(){ $("sum").classList.remove("open"); clearInterval(sumTimer); $("b-summary").focus(); }
+$("b-summary").onclick = openSummary;
+$("sum-close").onclick = closeSummary;
+$("sum").onclick = e => { if(e.target === $("sum")) closeSummary(); };
+document.addEventListener("keydown", e => { if(e.key === "Escape" && $("sum").classList.contains("open")) closeSummary(); });
+
 document.querySelectorAll("[data-m]").forEach(b=> b.onclick = async ()=>{ await post("/api/method",{method:b.dataset.m}); toast("切換到 " + NAMES[b.dataset.m]); });
 $("b-pause").onclick = ()=> post("/api/pause");
 $("b-save").onclick = async ()=>{ if(await post("/api/save")) toast("已存圖到主機"); };
-$("b-reset").onclick = async ()=>{ if(confirm("確定要把「" + (NAMES[curMethod]||curMethod) + "」的計數歸零嗎？（其他處理法不受影響）")){ await post("/api/reset"); lastSeq=""; toast("已重置 " + (NAMES[curMethod]||curMethod)); } };
+$("b-reset").onclick = async ()=>{ if(confirm("確定要把目前這個模型（" + $("stat-m").textContent + "）的計數歸零嗎？（其他處理法 / 模型不受影響）")){ await post("/api/reset"); lastSeq=""; toast("已重置 " + (NAMES[curMethod]||curMethod)); } };
 $("th").oninput = e=>{ thDragging = true; $("th-v").textContent = (+e.target.value).toFixed(2); };
 $("th").onchange = async e=>{ await post("/api/threshold",{value:+e.target.value}); thDragging = false; };
 poll();

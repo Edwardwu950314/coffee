@@ -97,7 +97,14 @@ python web_app.py --lan                             # 同網路的手機 / 筆�
 ```
 
 啟動後自動開啟瀏覽器（`http://localhost:8000`，`--port` 可改、`--no-browser` 不自動開）。畫面有即時影像、好壞豆統計、
-處理法切換、壞豆門檻滑桿、暫停 / 存圖 / 重置、最近辨識紀錄。每顆豆子累積 `--samples` 次辨識後定案並計入統計，同一顆不會重複計算。
+處理法切換、模型切換、壞豆門檻滑桿、暫停 / 存圖 / 重置、最近辨識紀錄、數據統整。每顆豆子累積 `--samples` 次辨識後定案並計入統計，同一顆不會重複計算。
+
+**挑選模型**：每種處理法可以挑不同的模型（原始部署中的、`r18`、`r18_dyn`、`convnext`、`convnext_dyn`，`models/` 底下找得到的才會出現）。
+網頁的「模型」面板可隨時切換，起始模型用 `--variant` 指定（例如 `python web_app.py --method sun --variant r18_dyn`）。
+目前用的模型會標在影像左上角（也會出現在存圖和辨識紀錄的縮圖上）；各模型的統計分開累計。命令列預測也可以選：`python predict.py --method sun --variant convnext_dyn`，輸出圖標題會註明模型。
+
+**統整**：右上角「📊 統整」會彈出視窗：本次執行的總顆數 / 好壞 / 壞豆率、各處理法 × 模型的累計（含平均壞豆機率與平均推論時間）、依處理法與依模型的合計，
+以及離線測試成績（讀自 `docs/model_eval.json`，詳見 `docs/model_comparison.md`）。
 
 Orin 版（`bean_classifier.py`）啟動時也會開同一個網頁介面（`WEB_ENABLED` / `WEB_PORT`）。介面程式在 `web_ui.py`。
 
