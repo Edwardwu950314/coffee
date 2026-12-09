@@ -17,6 +17,7 @@ import re
 from collections import Counter, defaultdict, deque
 from pathlib import Path
 
+import cv2
 import numpy as np
 from PIL import Image, ImageFilter
 
@@ -50,10 +51,26 @@ def largest_component(mask):
     return arr[:, 1], arr[:, 0]
 
 
+def find_bean_box_hsv(small):
+    """依 HSV 找豆子（與 beans.find_beans 同一組色相範圍）：生豆偏黃綠、白紙飽和度低。淡色豆子用色差法會只抓到棕色裂縫，這個方法能框到整顆。"""
+    hsv = cv2.cvtColor(cv2.cvtColor(np.asarray(small), cv2.COLOR_RGB2BGR), cv2.COLOR_BGR2HSV)
+    mask = cv2.inRange(hsv, (10, 40, 25), (45, 255, 255))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((9, 9), np.uint8))
+    n, _, stats, _ = cv2.connectedComponentsWithStats(mask)
+    if n < 2:
+        return None
+    x, y, w, h, area = stats[1 + np.argmax(stats[1:, cv2.CC_STAT_AREA])]
+    return (x, y, x + w, y + h) if area >= 30 else None
+
+
 def find_bean_box(img):
-    """在縮小的圖上找豆子：背景是單色紙，與背景顏色差異大的區域就是豆子（含一點陰影）。回傳 (l, t, r, b) 與縮小圖尺寸。"""
+    """在縮小的圖上找豆子。先用 HSV；找不到再退回色差法（背景是單色紙，與背景顏色差異大的區域就是豆子）。回傳 (l, t, r, b) 與縮小圖尺寸。"""
     small = img.copy()
     small.thumbnail((512, 512))
+    box = find_bean_box_hsv(small)
+    if box is not None:
+        return box, small.size
     arr = np.asarray(small, dtype=np.float32)
     background = np.median(arr.reshape(-1, 3), axis=0)  # 豆子只佔一小塊，整張圖的中位數顏色就是背景色
     diff = np.sqrt(((arr - background) ** 2).sum(axis=2))
