@@ -50,6 +50,16 @@ def find_beans(frame, min_area_ratio=0.0003, max_area_ratio=0.05):
     return boxes
 
 
+def draw_banner(frame, text):
+    """在畫面左上角標一行字（例如目前使用的模型）。cv2 畫不出中文，所以用英文；字體大小隨畫面寬度調整。"""
+    scale = max(0.6, frame.shape[1] / 1280.0) * 0.9
+    thickness = max(1, int(round(scale * 2)))
+    (text_w, text_h), baseline = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, scale, thickness)
+    pad = int(8 * scale + 4)
+    cv2.rectangle(frame, (0, 0), (text_w + 2 * pad, text_h + baseline + 2 * pad), (30, 30, 30), -1)
+    cv2.putText(frame, text, (pad, pad + text_h), cv2.FONT_HERSHEY_SIMPLEX, scale, (255, 255, 255), thickness, cv2.LINE_AA)
+
+
 def crop_square(pil, box, size, margin=1.5):
     """與訓練資料相同的裁法（見 prepare_dataset.crop_bean）：以豆子為中心、邊長 = 長邊 x 1.5，縮成 size x size。"""
     w, h = pil.size

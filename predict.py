@@ -12,6 +12,7 @@ from PIL import Image
 from dataset import PROJECT_ROOT, build_transform, list_images
 from model import load_checkpoint
 from prepare_dataset import crop_bean
+from variants import VARIANT_LABELS, VARIANT_SHORT, VARIANT_TAGS, list_variants  # noqa: F401（web_app 也從這裡 import）
 
 METHODS = ("water", "sun", "honey")  # 水洗 / 日曬 / 蜜處理
 CROP_SIZE = 256  # 要與 prepare_dataset.py 的 --size 相同
@@ -20,25 +21,6 @@ CROP_SIZE = 256  # 要與 prepare_dataset.py 的 --size 相同
 def model_path_for(method):
     """各處理法的預設（部署中）模型固定放在 models/<method>/best.pth。"""
     return PROJECT_ROOT / "models" / method / "best.pth"
-
-
-# 同一種處理法可以有多個模型：預設的放在 models/<method>/best.pth（key = "default"），
-# 其他的放在 models/<method>_<name>/best.pth（key = <name>）。
-VARIANT_LABELS = {"default": "原始（部署中）", "r18": "ResNet18", "r18_dyn": "ResNet18＋動態增強",
-                  "convnext": "ConvNeXt-Tiny", "convnext_dyn": "ConvNeXt-Tiny＋動態增強"}
-VARIANT_SHORT = {"default": "原始", "r18": "R18", "r18_dyn": "R18+動態", "convnext": "CNX", "convnext_dyn": "CNX+動態"}
-VARIANT_TAGS = {"default": "original", "r18": "r18", "r18_dyn": "r18+dyn", "convnext": "convnext", "convnext_dyn": "convnext+dyn"}  # 標在畫面上用（cv2 畫不出中文）
-
-
-def list_variants(method):
-    """回傳這個處理法現有的模型 [(key, 權重路徑), ...]，依 VARIANT_LABELS 的順序排列，其餘的接在後面。"""
-    found = []
-    if model_path_for(method).exists():
-        found.append(("default", model_path_for(method)))
-    for path in sorted((PROJECT_ROOT / "models").glob(f"{method}_*/best.pth")):
-        found.append((path.parent.name[len(method) + 1:], path))
-    order = list(VARIANT_LABELS)
-    return sorted(found, key=lambda item: (order.index(item[0]) if item[0] in order else len(order), item[0]))
 
 
 class Predictor:

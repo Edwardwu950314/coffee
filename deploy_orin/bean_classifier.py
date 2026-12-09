@@ -6,6 +6,7 @@
 所以所有除錯訊息一律 print 到終端機。相容 Python 3.6（Jetson Nano 內建版本）。
 """
 
+import gc
 import os
 import queue
 import sys
@@ -26,8 +27,9 @@ except ImportError:  # 沒有終端機鍵盤輸入（例如 Windows）就不啟�
 
 from dataset import PROJECT_ROOT, build_transform
 from model import load_checkpoint
-from beans import Tracker, crop_square, find_beans
-from web_ui import Stats, start_web_ui
+from beans import Tracker, crop_square, draw_banner, find_beans
+from variants import VARIANT_LABELS, VARIANT_TAGS, list_variants, load_benchmark
+from web_ui import Stats, build_summary, start_web_ui, variants_state
 
 # 網頁介面：Orin 螢幕開瀏覽器連 http://localhost:WEB_PORT，其他裝置連 http://<Orin 的 IP>:WEB_PORT。不需要就改成 False。
 WEB_ENABLED = True
@@ -60,8 +62,11 @@ SHOW_PREVIEW = True
 if sys.platform != "win32":
     os.environ.setdefault("DISPLAY", ":0")
 
-# 模型：水洗 water / 日曬 sun / 蜜處理 honey，檔案放在 models/<method>/best.pth。
+# 模型：水洗 water / 日曬 sun / 蜜處理 honey，預設模型放在 models/<method>/best.pth。
 METHOD = "water"
+# 同一種處理法可以有多個模型：預設（原始）是 "default"，其他放在 models/<method>_<名稱>/best.pth（r18 / r18_dyn / convnext / convnext_dyn）。
+# 這裡是起始模型，之後可以在網頁介面隨時切換。
+VARIANT = "default"
 # 壞豆機率 >= 這個值就判 BAD。調低 = 寧可錯殺也不漏抓壞豆。
 BAD_THRESHOLD = 0.5
 # 要與 prepare_dataset.py 的 --size 相同（訓練時裁出的豆子小圖大小）。
@@ -160,28 +165,35 @@ class ArduinoLink:
 class BeanModel:
     """訓練好的好豆 / 壞豆分類模型，前處理與訓練（predict.py）完全相同。"""
 
-    def __init__(self, method=METHOD):
+    def __init__(self, method=METHOD, variant=VARIANT):
         self.method = method
-        path = PROJECT_ROOT / "models" / method / "best.pth"
-        if not path.exists():
-            raise FileNotFoundError("找不到模型 {}，請先訓練：python train.py --method {}".format(path, method))
+        self.variant = variant
+        path = dict(list_variants(method)).get(variant)
+        if path is None:
+            raise FileNotFoundError("找不到模型 {} / {}（models/ 底下沒有對應的 best.pth），請先訓練：python train.py --method {}".format(method, variant, method))
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
         self.model, self.class_names, image_size = load_checkpoint(path, self.device)
         self.transform = build_transform(image_size, train=False)
         self.bad_index = self.class_names.index("bad")
+        self.on_latency = None  # 每次推論完呼叫 on_latency(毫秒)，網頁統整用來算平均推論時間
 
     @torch.no_grad()
     def p_bad(self, image):
         """image 是已經裁成方形的單顆豆子（PIL），回傳它是壞豆的機率。"""
+        started = time.perf_counter()
         x = self.transform(image).unsqueeze(0).to(self.device)
-        return torch.softmax(self.model(x), dim=1)[0, self.bad_index].item()
+        result = torch.softmax(self.model(x), dim=1)[0, self.bad_index].item()  # .item() 會等 GPU 算完，時間才準
+        if self.on_latency:
+            self.on_latency((time.perf_counter() - started) * 1000.0)
+        return result
 
 
-def load_model(method=METHOD):
-    """載入某個處理法的 AI 模型，並先用一張影像跑一次推論暖機。"""
-    model = BeanModel(method)
+def load_model(method=METHOD, variant=VARIANT):
+    """載入某個處理法的某個 AI 模型，並先用一張影像跑一次推論暖機。"""
+    model = BeanModel(method, variant)
     model.p_bad(Image.new("RGB", (CROP_SIZE, CROP_SIZE), (200, 200, 200)))  # 第一次推論特別慢（CUDA 初始化等），先跑掉
-    print("模型已載入：{}（{}），裝置：{}".format(method, model.class_names, model.device))
+    model.on_latency = None  # 暖機那次不算進平均
+    print("模型已載入：{} / {}（{}），裝置：{}".format(method, variant, model.class_names, model.device))
     return model
 
 
@@ -263,23 +275,44 @@ class Controls:
     """終端機按鍵：1 水洗 / 2 日曬 / 3 蜜處理 / 空白鍵 暫停（只凍結預覽，辨識不受影響）/ s 存圖 / q 離開。
 
     模型是共用的，切換時換掉 model 即可；辨識執行緒每顆豆子都會重新讀取目前的模型。
+    網頁介面還可以在每種處理法的多個模型之間切換（select_model），各模型的統計分開累計。
     """
 
     def __init__(self, model, vision, link=None):
         self.model = model
         self.vision = vision
         self.link = link
-        self.stats_by_method = {m: Stats() for m in METHODS}  # 三種處理法各自計數
+        self.variants = {m: list_variants(m) for m in METHODS}  # {處理法: [(模型代號, 權重路徑), ...]}
+        self.stats_by_key = {}      # {(處理法, 模型代號): Stats}，每個模型各自計數
+        self._stats_lock = threading.Lock()
+        self._load_lock = threading.Lock()
+        self.started = time.time()
+        self.benchmark, self.benchmark_info = load_benchmark()  # 離線測試成績（沒有 docs/model_eval.json 就不顯示）
         self.threshold = BAD_THRESHOLD  # 可由網頁介面即時調整
         self.loading = False            # 正在載入模型（網頁介面顯示用）
         self.paused = False
         self.frozen = None
+        self.frozen_tag = ""
         self.quit = threading.Event()
+        self._watch(self.model)
+
+    def stats_for(self, method, variant):
+        with self._stats_lock:
+            return self.stats_by_key.setdefault((method, variant), Stats())
+
+    def _watch(self, model):
+        """把這個模型的推論時間記到它自己的統計。"""
+        stats = self.stats_for(model.method, model.variant)
+        model.on_latency = stats.add_latency
 
     @property
     def stats(self):
-        """目前處理法的統計（網頁畫面顯示、重置的對象）。"""
-        return self.stats_by_method[self.model.method]
+        """目前模型的統計（網頁畫面顯示、重置的對象）。"""
+        return self.stats_for(self.model.method, self.model.variant)
+
+    def tag(self):
+        """標在畫面上的目前模型，例如 water | r18+dyn。"""
+        return "{} | {}".format(self.model.method, VARIANT_TAGS.get(self.model.variant, self.model.variant))
 
     # ---- 網頁介面使用的介面 ----
     def handle_key(self, key):
@@ -290,21 +323,65 @@ class Controls:
         print("壞豆門檻：{:.2f}".format(self.threshold))
 
     def state_info(self):
+        with self._stats_lock:
+            items = list(self.stats_by_key.items())
         return {
             "method": self.model.method,
+            "variant": self.model.variant,
+            "model_label": VARIANT_LABELS.get(self.model.variant, self.model.variant),
+            "variants": variants_state(self.variants),
+            "has_summary": True,
             "loading": self.loading,
             "paused": self.paused,
             "threshold": self.threshold,
             "camera_ok": self.vision.annotated() is not None,
             "arduino_ok": bool(self.link and self.link.connected),
-            "counts": {m: s.snapshot()["total"] for m, s in self.stats_by_method.items()},
+            "counts": {m: sum(s.total() for (mm, _), s in items if mm == m) for m in METHODS},
         }
+
+    def summary(self):
+        """網頁「統整」視窗的資料。"""
+        with self._stats_lock:
+            items = list(self.stats_by_key.items())
+        return build_summary(items, (self.model.method, self.model.variant), self.started, METHODS, self.benchmark, self.benchmark_info)
+
+    def select_model(self, method, variant=None):
+        """切換處理法 / 模型。variant 省略就沿用目前的模型代號（目前處理法沒有它就用 default）。回傳是否真的切換了。"""
+        if method not in METHODS:
+            return False
+        if variant is None:
+            variant = self.model.variant
+        if not any(key == variant for key, _ in self.variants[method]):
+            variant = "default"
+        if (method, variant) == (self.model.method, self.model.variant) or not self._load_lock.acquire(False):
+            return False
+        self.loading = True
+        try:
+            new = load_model(method, variant)
+            self._watch(new)
+            old, self.model = self.model, new
+            print("處理法：{}　模型：{}".format(METHOD_NAMES[method], VARIANT_LABELS.get(variant, variant)))
+            del old  # 釋放舊模型的記憶體（Jetson 的記憶體有限）；正在辨識中的那幾顆會先用完它
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
+            return True
+        except FileNotFoundError as error:
+            print(error)
+            return False
+        finally:
+            self.loading = False
+            self._load_lock.release()
 
     def frame(self):
         """預覽與存圖用的畫面（含框）；暫停時一直是凍結的那一張。"""
         if self.paused and self.frozen is not None:
-            return self.frozen.copy()
-        return self.vision.annotated()
+            frame, tag = self.frozen.copy(), self.frozen_tag
+        else:
+            frame, tag = self.vision.annotated(), self.tag()
+        if frame is not None:
+            draw_banner(frame, tag + ("  [paused]" if self.paused else ""))  # 左上角標出使用的模型
+        return frame
 
     def handle(self, key):
         if key == "q":
@@ -312,27 +389,18 @@ class Controls:
         elif key == " ":
             self.paused = not self.paused
             self.frozen = self.vision.annotated() if self.paused else None
+            self.frozen_tag = self.tag()
             print("暫停（畫面凍結）" if self.paused else "繼續")
         elif key == "s":
             frame = self.frame()
             if frame is None:
                 print("沒有相機畫面，無法存圖")
             else:
-                path = "capture_{}.png".format(int(time.time()))
+                path = "capture_{}_{}_{}.png".format(int(time.time()), self.model.method, self.model.variant)  # 檔名帶上模型
                 cv2.imwrite(path, frame)
                 print("saved", path)
         elif key in ("1", "2", "3"):
-            method = METHODS[int(key) - 1]
-            if method == self.model.method or self.loading:
-                return
-            self.loading = True
-            try:
-                self.model = load_model(method)
-                print("處理法：{}".format(METHOD_NAMES[method]))
-            except FileNotFoundError as error:
-                print(error)
-            finally:
-                self.loading = False
+            self.select_model(METHODS[int(key) - 1])
 
     def run(self):
         """在背景執行緒讀鍵盤（不用按 Enter）；stdin 不是終端機時什麼都不做。"""
@@ -419,7 +487,7 @@ def classify_worker(controls, jobs, link):
         status = "" if sent else "（未送出）"
         shown = "" if p_bad is None else "（壞豆機率 {:.0%}）".format(p_bad)
         print("豆子 {} -> {}{}，耗時 {:.0f} ms{}{}".format(bean_id, result, shown, elapsed * 1000, slow, status))
-        controls.stats_by_method[model.method].add(bean_id, result, p_bad, image, elapsed * 1000, note)
+        controls.stats_for(model.method, model.variant).add(bean_id, result, p_bad, image, elapsed * 1000, note, model=model.variant)
 
         if SAVE_DIR and frame is not None:
             filename = "{:05d}_{}_{}.jpg".format(bean_id, result, int(time.time() * 1000))
@@ -432,8 +500,6 @@ def show_preview(controls):
     frame = controls.frame()
     try:
         if frame is not None:
-            text = "{}{}".format(controls.model.method, " (paused)" if controls.paused else "")
-            cv2.putText(frame, text, (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.9, (0, 255, 255), 2)
             cv2.imshow("Coffee Bean Classifier", frame)
         key = cv2.waitKey(15) & 0xFF
     except cv2.error as error:

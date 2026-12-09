@@ -26,6 +26,8 @@ from socketserver import ThreadingMixIn
 import cv2
 import numpy as np
 
+from variants import VARIANT_LABELS, VARIANT_SHORT
+
 STREAM_FPS = 15
 JPEG_QUALITY = 70
 THUMB_SIZE = 96
@@ -91,9 +93,6 @@ class Stats:
             if not note and p_bad is not None:
                 self.p_sum += p_bad
                 self.p_n += 1
-            if elapsed_ms is not None:
-                self.lat_sum += elapsed_ms
-                self.lat_n += 1
             self.times.append(now)
             self.recent.appendleft({"seq": self.seq, "bean_id": bean_id, "result": result, "p_bad": p_bad,
                                     "ms": elapsed_ms, "note": note, "time": now, "thumb": thumb, "model": model})
@@ -124,6 +123,61 @@ class Stats:
                             "model": r["model"]}
                            for r in self.recent],
             }
+
+
+def variants_state(variants):
+    """{處理法: [(模型代號, 路徑), ...]} -> 網頁模型選單用的 {處理法: [{key, label, short}, ...]}。"""
+    return {m: [{"key": k, "label": VARIANT_LABELS.get(k, k), "short": VARIANT_SHORT.get(k, k)} for k, _ in vs]
+            for m, vs in variants.items()}
+
+
+def _rate(part, total):
+    return part / total if total else 0.0
+
+
+def build_summary(stats_items, current, started, methods, benchmark=(), benchmark_info=None):
+    """
+    網頁「統整」視窗的資料。stats_items 是 [((處理法, 模型代號), Stats), ...]，current 是目前的 (處理法, 模型代號)。
+    回傳各處理法 x 模型的累計、依處理法 / 依模型合計、離線測試成績（benchmark，標出目前模型）。
+    電腦版（web_app.py）與 Orin 版（bean_classifier.py）共用。
+    """
+    method_order = {m: i for i, m in enumerate(methods)}
+    variant_order = {k: i for i, k in enumerate(VARIANT_LABELS)}
+    rows = []
+    for (method, variant), stats in stats_items:
+        snap = stats.snapshot()
+        if snap["total"] == 0 and (method, variant) != current:
+            continue  # 沒用過的模型不列出來
+        rows.append({"method": method, "variant": variant, "label": VARIANT_LABELS.get(variant, variant),
+                     "total": snap["total"], "good": snap["good"], "bad": snap["bad"], "bad_rate": snap["bad_rate"],
+                     "avg_p_bad": snap["avg_p_bad"], "avg_ms": snap["avg_ms"], "current": (method, variant) == current,
+                     "p_sum": snap["p_sum"], "p_n": snap["p_n"], "lat_sum": snap["lat_sum"], "lat_n": snap["lat_n"]})
+    rows.sort(key=lambda r: (method_order.get(r["method"], 99), variant_order.get(r["variant"], 99), r["variant"]))
+
+    def combine(group):
+        total = sum(r["total"] for r in group)
+        good = sum(r["good"] for r in group)
+        p_n = sum(r["p_n"] for r in group)
+        lat_n = sum(r["lat_n"] for r in group)
+        return {"total": total, "good": good, "bad": total - good, "bad_rate": _rate(total - good, total),
+                "avg_p_bad": sum(r["p_sum"] for r in group) / p_n if p_n else None,
+                "avg_ms": sum(r["lat_sum"] for r in group) / lat_n if lat_n else None}
+
+    by_method = [dict(method=m, **combine([r for r in rows if r["method"] == m])) for m in methods
+                 if any(r["method"] == m for r in rows)]
+    used = sorted({r["variant"] for r in rows}, key=lambda k: (variant_order.get(k, 99), k))
+    by_variant = [dict(variant=v, label=VARIANT_LABELS.get(v, v), **combine([r for r in rows if r["variant"] == v])) for v in used]
+    totals = combine(rows)
+    bench = [dict(r, label=VARIANT_LABELS.get(r["variant"], r["variant"]), current=(r["method"], r["variant"]) == current)
+             for r in benchmark]
+    for r in rows:  # 內部用的加總不用送給網頁
+        for key in ("p_sum", "p_n", "lat_sum", "lat_n"):
+            r.pop(key)
+    info = benchmark_info or {}
+    return {"available": True, "uptime_s": time.time() - started, "totals": totals,
+            "current": {"method": current[0], "variant": current[1], "label": VARIANT_LABELS.get(current[1], current[1])},
+            "rows": rows, "by_method": by_method, "by_variant": by_variant, "benchmark": bench,
+            "latency_ms": info.get("latency_ms"), "gpu": info.get("gpu")}
 
 
 class _Server(ThreadingMixIn, HTTPServer):

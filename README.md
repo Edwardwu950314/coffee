@@ -106,7 +106,9 @@ python web_app.py --lan                             # 同網路的手機 / 筆�
 **統整**：右上角「📊 統整」會彈出視窗：本次執行的總顆數 / 好壞 / 壞豆率、各處理法 × 模型的累計（含平均壞豆機率與平均推論時間）、依處理法與依模型的合計，
 以及離線測試成績（讀自 `docs/model_eval.json`，詳見 `docs/model_comparison.md`）。
 
-Orin 版（`bean_classifier.py`）啟動時也會開同一個網頁介面（`WEB_ENABLED` / `WEB_PORT`）。介面程式在 `web_ui.py`。
+Orin 版（`bean_classifier.py`）啟動時也會開同一個網頁介面（`WEB_ENABLED` / `WEB_PORT`），同樣可以挑模型、看統整，
+畫面左上角也會標出模型；起始模型用檔案開頭的 `VARIANT` 設定。介面程式在 `web_ui.py`，模型清單在 `variants.py`。
+新訓練的模型資料夾（`models/<method>_r18/` 等）和 `docs/model_eval.json` 要自己複製到 Orin 上，沒有的話選單只會出現原始模型、統整不顯示離線成績。
 
 ## 新增日曬 / 蜜處理
 

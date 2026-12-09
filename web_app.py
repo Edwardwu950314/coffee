@@ -18,7 +18,6 @@
 """
 
 import argparse
-import json
 import os
 import threading
 import time
@@ -27,28 +26,13 @@ import webbrowser
 import cv2
 from PIL import Image
 
-from beans import Tracker, crop_square, find_beans
-from dataset import PROJECT_ROOT
-from predict import CROP_SIZE, METHODS, VARIANT_LABELS, VARIANT_SHORT, VARIANT_TAGS, Predictor, list_variants
-from web_ui import Stats, start_web_ui
+from beans import Tracker, crop_square, draw_banner, find_beans
+from predict import CROP_SIZE, METHODS, VARIANT_LABELS, VARIANT_TAGS, Predictor, list_variants
+from variants import load_benchmark
+from web_ui import Stats, build_summary, start_web_ui, variants_state
 
 ROTATIONS = {90: cv2.ROTATE_90_CLOCKWISE, 180: cv2.ROTATE_180, 270: cv2.ROTATE_90_COUNTERCLOCKWISE}
 METHOD_KEYS = {"1": 0, "2": 1, "3": 2}  # 與網頁介面約定的按鍵：1 水洗 / 2 日曬 / 3 蜜處理
-BENCHMARK_FILE = PROJECT_ROOT / "docs" / "model_eval.json"  # 離線測試成績（統整視窗顯示用），沒有這個檔案就不顯示
-
-
-def load_benchmark():
-    """讀離線測試成績；檔案不存在或壞掉就回傳 ([], {})，不影響主程式。"""
-    try:
-        with open(BENCHMARK_FILE, encoding="utf-8") as f:
-            data = json.load(f)
-        return data.get("results", []), {"latency_ms": data.get("latency_ms"), "gpu": data.get("gpu")}
-    except (OSError, ValueError):
-        return [], {}
-
-
-def rate(part, total):
-    return part / total if total else 0.0
 
 
 class BeanApp:
@@ -183,16 +167,6 @@ class BeanApp:
             time.sleep(max(0.0, self.args.interval - (time.time() - started)))
 
     # ---- web_ui 需要的介面 ----
-    @staticmethod
-    def _banner(frame, text):
-        """在畫面左上角標出使用的模型（cv2 畫不出中文，所以用英文代號）。字體大小隨畫面寬度調整。"""
-        scale = max(0.6, frame.shape[1] / 1280.0) * 0.9
-        thickness = max(1, int(round(scale * 2)))
-        (text_w, text_h), baseline = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, scale, thickness)
-        pad = int(8 * scale + 4)
-        cv2.rectangle(frame, (0, 0), (text_w + 2 * pad, text_h + baseline + 2 * pad), (30, 30, 30), -1)
-        cv2.putText(frame, text, (pad, pad + text_h), cv2.FONT_HERSHEY_SIMPLEX, scale, (255, 255, 255), thickness, cv2.LINE_AA)
-
     def _annotate(self, frame):
         for box, p_bad, track_id, result in self._results:
             is_bad = (result == "BAD") if result else (p_bad >= self.threshold)
@@ -202,7 +176,7 @@ class BeanApp:
             cv2.putText(frame, "#{} {:.0%}".format(track_id, p_bad), (x1, max(y1 - 8, 15)),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.9, color, 2)
         method, variant = self._results_key
-        self._banner(frame, "{} | {}".format(method, VARIANT_TAGS.get(variant, variant)))
+        draw_banner(frame, "{} | {}".format(method, VARIANT_TAGS.get(variant, variant)))
         return frame
 
     def frame(self):
@@ -216,54 +190,17 @@ class BeanApp:
         with self._stats_lock:
             items = list(self.stats_by_key.items())
         return {"method": self.method, "variant": self.variant, "model_label": VARIANT_LABELS.get(self.variant, self.variant),
-                "variants": {m: [{"key": k, "label": VARIANT_LABELS.get(k, k), "short": VARIANT_SHORT.get(k, k)} for k, _ in vs]
-                             for m, vs in self.variants.items()},
+                "variants": variants_state(self.variants),
                 "loading": self.loading, "paused": self.paused,
                 "threshold": self.threshold, "camera_ok": self._frame is not None,
                 "arduino_ok": None, "mode": self.mode, "hint": self.hint, "has_summary": True,
                 "counts": {m: sum(s.total() for (mm, _), s in items if mm == m) for m in METHODS}}
 
     def summary(self):
-        """網頁「統整」視窗的資料：各處理法 × 模型的累計、依處理法 / 依模型合計、離線測試成績。"""
+        """網頁「統整」視窗的資料：各處理法 x 模型的累計、依處理法 / 模型合計、離線測試成績。"""
         with self._stats_lock:
             items = list(self.stats_by_key.items())
-        current = (self.method, self.variant)
-        method_order = {m: i for i, m in enumerate(METHODS)}
-        variant_order = {k: i for i, k in enumerate(VARIANT_LABELS)}
-        rows = []
-        for (method, variant), stats in items:
-            snap = stats.snapshot()
-            if snap["total"] == 0 and (method, variant) != current:
-                continue
-            rows.append({"method": method, "variant": variant, "label": VARIANT_LABELS.get(variant, variant),
-                         "total": snap["total"], "good": snap["good"], "bad": snap["bad"], "bad_rate": snap["bad_rate"],
-                         "avg_p_bad": snap["avg_p_bad"], "avg_ms": snap["avg_ms"], "current": (method, variant) == current,
-                         "p_sum": snap["p_sum"], "p_n": snap["p_n"], "lat_sum": snap["lat_sum"], "lat_n": snap["lat_n"]})
-        rows.sort(key=lambda r: (method_order.get(r["method"], 99), variant_order.get(r["variant"], 99), r["variant"]))
-
-        def combine(group):
-            total = sum(r["total"] for r in group)
-            good = sum(r["good"] for r in group)
-            p_n = sum(r["p_n"] for r in group)
-            lat_n = sum(r["lat_n"] for r in group)
-            return {"total": total, "good": good, "bad": total - good, "bad_rate": rate(total - good, total),
-                    "avg_p_bad": sum(r["p_sum"] for r in group) / p_n if p_n else None,
-                    "avg_ms": sum(r["lat_sum"] for r in group) / lat_n if lat_n else None}
-
-        by_method = [dict(method=m, **combine([r for r in rows if r["method"] == m])) for m in METHODS
-                     if any(r["method"] == m for r in rows)]
-        variants_used = sorted({r["variant"] for r in rows}, key=lambda k: (variant_order.get(k, 99), k))
-        by_variant = [dict(variant=v, label=VARIANT_LABELS.get(v, v), **combine([r for r in rows if r["variant"] == v]))
-                      for v in variants_used]
-        benchmark = [dict(r, label=VARIANT_LABELS.get(r["variant"], r["variant"]), current=(r["method"], r["variant"]) == current)
-                     for r in self.benchmark]
-        for r in rows:  # 內部用的加總不用送給網頁
-            for key in ("p_sum", "p_n", "lat_sum", "lat_n"):
-                r.pop(key)
-        return {"available": True, "uptime_s": time.time() - self.started, "totals": combine_totals(by_method),
-                "current": {"method": self.method, "variant": self.variant, "label": VARIANT_LABELS.get(self.variant, self.variant)},
-                "rows": rows, "by_method": by_method, "by_variant": by_variant, "benchmark": benchmark,
-                "latency_ms": self.benchmark_info.get("latency_ms"), "gpu": self.benchmark_info.get("gpu")}
+        return build_summary(items, (self.method, self.variant), self.started, METHODS, self.benchmark, self.benchmark_info)
 
     def set_threshold(self, value):
         self.threshold = min(max(value, 0.0), 1.0)
@@ -325,14 +262,6 @@ class BeanApp:
     def close(self):
         self._running = False
         self._cap.release()
-
-
-def combine_totals(by_method):
-    total = sum(r["total"] for r in by_method)
-    good = sum(r["good"] for r in by_method)
-    p_weight = [(r["avg_p_bad"], r["total"]) for r in by_method if r["avg_p_bad"] is not None]
-    return {"total": total, "good": good, "bad": total - good, "bad_rate": rate(total - good, total),
-            "avg_p_bad": sum(p * n for p, n in p_weight) / sum(n for _, n in p_weight) if p_weight else None}
 
 
 def main():
