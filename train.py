@@ -228,7 +228,7 @@ def main():
     parser.add_argument("--split", type=Path, default=None,
                         help="Split file created by prepare_dataset.py (default: splits/<method>.json)")
     parser.add_argument("--out-dir", type=Path, default=None,
-                        help="Output folder (default: runs/<method>/<timestamp>)")
+                        help="Output folder (default: runs/<method>/<timestamp>_<model>)")
     parser.add_argument("--epochs", type=int, default=30)       # 整份訓練資料最多重複看幾遍
     parser.add_argument("--patience", type=int, default=8)      # 驗證分數連續幾個 epoch 沒進步就提早停止
     parser.add_argument("--batch-size", type=int, default=16)   # 一次丟幾張圖片進模型
@@ -268,7 +268,9 @@ def main():
     num_classes = len(class_names)
 
     # 每次訓練都存到獨立的資料夾，不會覆蓋上一次的結果，方便比較不同實驗
-    out_dir = args.out_dir or PROJECT_ROOT / "runs" / args.method / datetime.now().strftime("%Y%m%d-%H%M%S")
+    # 資料夾名稱後面接模型名稱（有 --deploy-name 就用它，否則用 backbone[_dyn]），一眼就看得出是哪個模型的紀錄
+    run_suffix = args.deploy_name or (args.arch + ("_dyn" if args.dynamic_aug else ""))
+    out_dir = args.out_dir or PROJECT_ROOT / "runs" / args.method / f"{datetime.now().strftime('%Y%m%d-%H%M%S')}_{run_suffix}"
     out_dir.mkdir(parents=True, exist_ok=True)
     model_info = describe_model(args)
     model_line = f"{model_info['model_label']}  (variant={model_info['variant']}, arch={args.arch}, dynamic_aug={args.dynamic_aug}, method={args.method})"

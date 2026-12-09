@@ -32,7 +32,7 @@ ResNet18（ImageNet 預訓練）二分類，train/val/test = 942 / 202 / 202 張
 ## 壞豆信心度與錯誤清單
 
 - **信心度 p_bad**：模型認為該顆是壞豆的機率（0~1）。`predict.py` 每張都會印出 `bad 信心度`，`Predictor.predict` 回傳 `(label, 判定機率, p_bad)`。可自訂門檻（如 p_bad > 0.3 即視為壞豆）來減少漏抓。
-- **每次訓練結束**會在 `runs/<method>/<時間戳>/` 產生：
+- **每次訓練結束**會在 `runs/<method>/<時間戳>_<模型>/` 產生（資料夾名稱結尾是模型，例如 `20261209-212155_convnext`；config.json / report.txt 也有標註）：
   - `predictions_val.csv` / `predictions_test.csv`：每張照片的實際/預測類別與 p_bad
   - `errors_val.txt` / `errors_test.txt`：所有判錯的照片，分成「漏抓（壞豆判成好豆）」與「誤判（好豆判成壞豆）」，依離譜程度排序
   - `errors/<split>/{missed,false_alarm}/`：把判錯的照片複製出來，檔名開頭是 p_bad，方便直接檢視
@@ -45,7 +45,7 @@ coffee/<method>/{good,bad}/*.jpg   原始照片（4096x3072，一張一顆豆子
 cache/<method>/{good,bad}/*.jpg    裁成單顆豆子的 256x256 圖（自動產生）
 splits/<method>.json               train/val/test 切分結果
 models/<method>/best.pth           各處理法的部署模型（predict.py 讀這裡）
-runs/<method>/<時間戳>/            每次訓練的紀錄：曲線、混淆矩陣、report.txt
+runs/<method>/<時間戳>_<模型>/      每次訓練的紀錄：曲線、混淆矩陣、report.txt
 ```
 
 程式：`prepare_dataset.py`（裁切＋切分）、`dataset.py`（資料集與前處理）、`model.py`（模型）、`train.py`（訓練）、`predict.py`（推論）。
