@@ -1,8 +1,13 @@
+import io
 import json
 import os
+import random
 from pathlib import Path
 
-from PIL import Image  # 用來開啟、讀取圖片檔案
+import cv2  # 動態模糊用的卷積（專案本來就有安裝 opencv）
+import numpy as np
+import torch
+from PIL import Image, ImageFilter  # 用來開啟、讀取圖片檔案
 from torch.utils.data import Dataset  # PyTorch 規定的「資料集」基底類別
 from torchvision import transforms  # 圖片前處理工具（縮放、轉張量、正規化等）
 
@@ -20,9 +25,9 @@ IMAGENET_STD = [0.229, 0.224, 0.225]
 
 def get_class_names(data_dir):
     """
-    類別名稱 = data_dir 底下每一個子資料夾的名字，例如 data/train/Broken、data/train/Cut ...
+    類別名稱 = data_dir 底下每一個子資料夾的名字，例如 coffee/water/bad、coffee/water/good
     用 sorted() 排序是為了確保每次執行「類別名稱 -> 數字編號」的對應關係都一致，
-    否則今天訓練時 Broken=0，明天推論時 Broken 卻變成 3，模型就會亂猜。
+    否則今天訓練時 bad=0，明天推論時 bad 卻變成 1，模型就會亂猜。
     """
     return sorted([
         name for name in os.listdir(data_dir)
@@ -39,24 +44,118 @@ def list_images(folder):
     return sorted(p for p in Path(folder).rglob("*") if p.is_file() and is_image_file(p.name))
 
 
-def build_transform(image_size, train):
+class RandomMotionBlur:
+    """
+    模擬「豆子在輸送帶上移動、快門來不及凍結」造成的動態模糊。
+    隨機選一個長度與方向，在該方向上把像素平均，就像豆子在曝光期間沿著這條線滑過去。
+    """
+
+    def __init__(self, p=0.5, min_len=3, max_len=15):
+        self.p, self.min_len, self.max_len = p, min_len, max_len
+
+    def __call__(self, img):
+        if random.random() >= self.p:
+            return img
+        length = random.randint(self.min_len, self.max_len)
+        angle = random.uniform(0, 180)
+        kernel = np.zeros((length, length), dtype=np.float32)
+        c = (length - 1) / 2
+        dx, dy = np.cos(np.radians(angle)) * c, np.sin(np.radians(angle)) * c
+        cv2.line(kernel, (round(c - dx), round(c - dy)), (round(c + dx), round(c + dy)), 1.0, 1)
+        kernel /= kernel.sum()
+        blurred = cv2.filter2D(np.asarray(img), -1, kernel, borderType=cv2.BORDER_REFLECT)
+        return Image.fromarray(blurred)
+
+
+class RandomGaussianBlur:
+    """模擬手機對焦沒對準（失焦）造成的整張圖變糊。"""
+
+    def __init__(self, p=0.3, min_radius=0.5, max_radius=2.0):
+        self.p, self.min_radius, self.max_radius = p, min_radius, max_radius
+
+    def __call__(self, img):
+        if random.random() >= self.p:
+            return img
+        return img.filter(ImageFilter.GaussianBlur(random.uniform(self.min_radius, self.max_radius)))
+
+
+class RandomDownscale:
+    """
+    模擬串流畫面中豆子只佔幾十個像素：先縮到原尺寸的一小部分（細節就丟掉了），再放大回原尺寸。
+    縮小與放大都用 BILINEAR，放大回來的圖會是糊糊的方塊感，跟實際串流裁出來的豆子很像。
+    """
+
+    def __init__(self, p=0.5, min_scale=0.15, max_scale=0.5):
+        self.p, self.min_scale, self.max_scale = p, min_scale, max_scale
+
+    def __call__(self, img):
+        if random.random() >= self.p:
+            return img
+        w, h = img.size
+        scale = random.uniform(self.min_scale, self.max_scale)
+        small = img.resize((max(1, round(w * scale)), max(1, round(h * scale))), Image.BILINEAR)
+        return small.resize((w, h), Image.BILINEAR)
+
+
+class RandomJPEG:
+    """模擬串流的 JPEG / 影片壓縮：存成低品質 JPEG 再讀回來，會出現方塊雜訊與色彩斷層。"""
+
+    def __init__(self, p=0.5, min_quality=30, max_quality=90):
+        self.p, self.min_quality, self.max_quality = p, min_quality, max_quality
+
+    def __call__(self, img):
+        if random.random() >= self.p:
+            return img
+        buffer = io.BytesIO()
+        img.save(buffer, format="JPEG", quality=random.randint(self.min_quality, self.max_quality))
+        buffer.seek(0)
+        return Image.open(buffer).convert("RGB")
+
+
+class RandomGaussianNoise:
+    """
+    模擬相機在光線不足時的感光雜訊。作用在 ToTensor 之後、Normalize 之前的張量上（數值範圍 0~1），
+    加完後 clamp 回 0~1，避免出現不可能的亮度。隨機數用 torch，DataLoader 的每個 worker 才會各自有不同的雜訊。
+    """
+
+    def __init__(self, p=0.3, min_std=0.01, max_std=0.05):
+        self.p, self.min_std, self.max_std = p, min_std, max_std
+
+    def __call__(self, tensor):
+        if random.random() >= self.p:
+            return tensor
+        std = random.uniform(self.min_std, self.max_std)
+        return (tensor + torch.randn_like(tensor) * std).clamp(0.0, 1.0)
+
+
+def build_transform(image_size, train, dynamic_aug=False):
     """
     訓練與推論共用同一個函式建立前處理，確保兩邊的 resize 大小、正規化數值永遠一致。
+    dynamic_aug=True（只在 train=True 時有效）會額外模擬輸送帶上的動態模糊、串流壓縮與雜訊；
+    False 時訓練 transform 與加入此功能之前完全相同。
     """
     if train:
         # 訓練用：故意加入隨機變化（資料增強 / augmentation），
         # 讓模型看到「同一顆豆子的不同角度、大小、亮度版本」，避免死記照片、提升泛化能力。
         # 咖啡豆拍照沒有固定方向，所以上下翻轉、任意旋轉都是合理的變化。
-        return transforms.Compose([
+        steps = [
             transforms.RandomResizedCrop(image_size, scale=(0.6, 1.0), ratio=(0.85, 1.15)),  # 隨機裁切一部分再縮放
             transforms.RandomHorizontalFlip(),                                            # 隨機左右翻轉
             transforms.RandomVerticalFlip(),                                              # 隨機上下翻轉
             transforms.RandomRotation(degrees=30),                                        # 隨機旋轉 ±30 度
             transforms.ColorJitter(brightness=0.3, contrast=0.3, saturation=0.2, hue=0.05),  # 隨機調整亮度/對比/飽和度/色調
-            transforms.ToTensor(),                                                        # 圖片轉成 PyTorch 看得懂的張量 (Tensor)
+        ]
+        if dynamic_aug:
+            # 順序比照真實串流：相機拍攝（動態模糊、失焦）→ 畫面縮小（豆子像素少）→ 串流壓縮
+            steps += [RandomMotionBlur(), RandomGaussianBlur(), RandomDownscale(), RandomJPEG()]
+        steps.append(transforms.ToTensor())                                               # 圖片轉成 PyTorch 看得懂的張量 (Tensor)
+        if dynamic_aug:
+            steps.append(RandomGaussianNoise())                                           # 感光雜訊（要在張量上、Normalize 之前加）
+        steps += [
             transforms.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD),
             transforms.RandomErasing(p=0.25, scale=(0.02, 0.15), value="random"),         # 隨機遮住一小塊，逼模型不能只靠單一局部特徵
-        ])
+        ]
+        return transforms.Compose(steps)
 
     # 驗證/測試/推論用：不做隨機變化，每次看同一張圖都應該得到一樣的結果
     return transforms.Compose([
@@ -68,7 +167,7 @@ def build_transform(image_size, train):
 
 def load_split(split_file):
     """
-    讀取 make_split.py 產生的切分檔，回傳 (class_names, {"train": [...], "val": [...], "test": [...]})。
+    讀取 prepare_dataset.py 產生的切分檔（splits/<method>.json），回傳 (class_names, {"train": [...], "val": [...], "test": [...]})。
     每筆樣本是 (圖片絕對路徑, 標籤數字)。切分檔裡存的是相對專案根目錄的路徑，換電腦也能用。
     """
     with open(split_file, "r", encoding="utf-8") as f:

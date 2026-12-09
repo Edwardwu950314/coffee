@@ -4,6 +4,7 @@ import json
 import os
 import random
 import shutil
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -225,7 +226,7 @@ def main():
     parser.add_argument("--lr", type=float, default=1e-4)       # learning rate：每次調整參數的步伐大小
     parser.add_argument("--img-size", type=int, default=224)    # 圖片統一縮放成幾 x 幾
     parser.add_argument("--arch", type=str, default="resnet18",
-                        choices=["resnet18", "resnet50", "efficientnet_b0"])  # backbone 架構
+                        choices=["resnet18", "resnet50", "efficientnet_b0", "convnext_tiny"])  # backbone 架構
     parser.add_argument("--dropout", type=float, default=0.5)          # 分類頭前的 Dropout 比例
     parser.add_argument("--weight-decay", type=float, default=0.05)    # 參數懲罰強度，越大越抑制 overfitting
     parser.add_argument("--label-smoothing", type=float, default=0.1)  # 標籤平滑：不讓模型對答案過度自信
@@ -234,8 +235,15 @@ def main():
     parser.add_argument("--no-class-weights", action="store_true", help="Disable class-balanced loss")
     parser.add_argument("--no-amp", action="store_true", help="Disable mixed precision on GPU")
     parser.add_argument("--device", type=str, default="auto")   # 用 CPU 還是 GPU 訓練
+    parser.add_argument("--dynamic-aug", action="store_true",
+                        help="Add conveyor-style augmentation (motion blur, downscale, JPEG, noise) to training")
+    parser.add_argument("--deploy-name", type=str, default=None,
+                        help="Copy best weights to models/<method>_<name>/best.pth instead of models/<method>/best.pth")
+    parser.add_argument("--no-deploy", action="store_true",
+                        help="Do not copy weights into models/ at all (keep results under runs/ only)")
     args = parser.parse_args()
 
+    start_time = time.perf_counter()  # 記錄整個訓練程序花的時間（含最後的評估），存在 timing.json
     set_seed(args.seed)
 
     # 自動判斷有沒有可用的 GPU（cuda），有的話用 GPU 訓練會快非常多
@@ -261,7 +269,7 @@ def main():
     print(f"Outputs: {out_dir}")
 
     # 建立訓練集（會做資料增強）跟驗證/測試集（不做資料增強，維持穩定評估標準）
-    train_dataset = ImageListDataset(splits["train"], build_transform(args.img_size, train=True))
+    train_dataset = ImageListDataset(splits["train"], build_transform(args.img_size, train=True, dynamic_aug=args.dynamic_aug))
     eval_transform = build_transform(args.img_size, train=False)
     val_dataset = ImageListDataset(splits["val"], eval_transform)
     test_dataset = ImageListDataset(splits["test"], eval_transform)
@@ -375,12 +383,23 @@ def main():
     print("\n" + error_texts["test"])
     print(f"(val 的錯誤清單見 {out_dir / 'errors_val.txt'}；錯誤照片已複製到 {out_dir / 'errors'})")
     # 把這次的最佳權重放到固定位置，predict.py / 之後的 App 用 --method 切換時就是讀這裡
-    final_path = PROJECT_ROOT / "models" / args.method / "best.pth"
-    final_path.parent.mkdir(parents=True, exist_ok=True)
-    shutil.copy2(out_dir / "best.pth", final_path)
     print(f"Saved weights: {out_dir / 'best.pth'}, {out_dir / 'last.pth'}")
-    print(f"Deployed model: {final_path}")
+    if args.no_deploy:
+        if args.deploy_name:
+            print("Note: --no-deploy takes priority, --deploy-name is ignored.")
+        print("Not deployed (--no-deploy).")
+    else:
+        # 指定 --deploy-name 時放到另一個資料夾，不會動到原本部署中的 models/<method>/best.pth
+        folder = f"{args.method}_{args.deploy_name}" if args.deploy_name else args.method
+        final_path = PROJECT_ROOT / "models" / folder / "best.pth"
+        final_path.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(out_dir / "best.pth", final_path)
+        print(f"Deployed model: {final_path}")
     print(f"Saved report:  {report_path}")
+    elapsed = time.perf_counter() - start_time
+    with open(out_dir / "timing.json", "w", encoding="utf-8") as f:
+        json.dump({"total_seconds": round(elapsed, 1), "best_epoch": best_epoch, "epochs_run": epoch}, f, indent=2)
+    print(f"Elapsed: {elapsed / 60:.1f} min  (saved to {out_dir / 'timing.json'})")
 
 
 if __name__ == "__main__":

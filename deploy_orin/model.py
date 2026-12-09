@@ -22,6 +22,13 @@ class CoffeeBeanClassifier(nn.Module):
             net = models.efficientnet_b0(weights=weights)
             self.backbone = nn.Sequential(net.features, net.avgpool)
             feat_dim = net.classifier[1].in_features
+        elif arch == "convnext_tiny":
+            net = models.convnext_tiny(weights=weights)
+            # classifier = [LayerNorm2d, Flatten, Linear(768, 1000)]。
+            # 最前面的 LayerNorm2d 是預訓練權重的一部分（特徵要先正規化才符合後面的分佈），所以放進 backbone；
+            # Flatten 由 forward 負責，ImageNet 的 1000 類 Linear 拿掉。
+            self.backbone = nn.Sequential(net.features, net.avgpool, net.classifier[0])
+            feat_dim = net.classifier[2].in_features
         else:  # resnet18 / resnet50 ...
             net = getattr(models, arch)(weights=weights)
             # 拿掉最後那層 ImageNet 1000 類的分類層，只留下「抽取圖片特徵」的部分
@@ -29,7 +36,7 @@ class CoffeeBeanClassifier(nn.Module):
             feat_dim = net.fc.in_features
 
         # 2. 分類頭 (classifier head)：負責「猜是哪一類」
-        #    backbone 輸出的是 feat_dim 個數字（圖片的特徵摘要；ResNet18 為 512、ResNet50 為 2048、EfficientNet-B0 為 1280），
+        #    backbone 輸出的是 feat_dim 個數字（圖片的特徵摘要；ResNet18 為 512、ResNet50 為 2048、EfficientNet-B0 為 1280、ConvNeXt-Tiny 為 768），
         #    這裡用一個全新的線性層，把 feat_dim 個數字轉成 num_classes 個分數。
         #    這一層是模型裡「唯一需要從頭學」的部分，因為 ImageNet 沒教過咖啡豆缺陷長怎樣。
         #    前面加 Dropout：訓練時隨機丟掉一部分特徵，防止模型太依賴少數特徵而 overfitting。
@@ -96,7 +103,9 @@ if __name__ == "__main__":
     # 這段只有直接執行 `python model.py` 時才會跑，
     # 用假資料快速檢查模型輸入輸出的形狀對不對，方便偵錯。
     mock_input = torch.randn(2, 3, 224, 224)  # 假裝有 2 張 224x224 的彩色圖片
-    model = CoffeeBeanClassifier(num_classes=2, pretrained=False)
-    logits = model(mock_input)
     print(f"input shape: {mock_input.shape}")
-    print(f"output shape: {logits.shape}")  # 應該會是 (2, 2)：2張圖，各2個類別分數
+    for name in ["resnet18", "efficientnet_b0", "convnext_tiny"]:
+        model = CoffeeBeanClassifier(num_classes=2, pretrained=False, arch=name).eval()
+        logits = model(mock_input)
+        print(f"{name}: output shape {tuple(logits.shape)}")  # 應該會是 (2, 2)：2張圖，各2個類別分數
+        assert logits.shape == (2, 2)
