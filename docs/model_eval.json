@@ -1,5 +1,5 @@
 {
- "note": "離線測試成績，詳見 docs/model_comparison.md（2026-12-09，新裁切 test；動態測試＝降到 0.25 倍＋水平動態模糊 9px＋JPEG 50）。",
+ "note": "離線測試成績，詳見 model_comparison.md（2026-12-09，新裁切 test；動態測試＝降到 0.25 倍＋水平動態模糊 9px＋JPEG 50）。",
  "gpu": "NVIDIA GeForce RTX 4060",
  "latency_ms": {
   "resnet18": 2.19,

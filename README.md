@@ -104,7 +104,7 @@ python web_app.py --lan                             # 同網路的手機 / 筆�
 目前用的模型會標在影像左上角（也會出現在存圖和辨識紀錄的縮圖上）；各模型的統計分開累計。命令列預測也可以選：`python predict.py --method sun --variant convnext_dyn`，輸出圖標題會註明模型。
 
 **統整**：右上角「📊 統整」會彈出視窗：本次執行的總顆數 / 好壞 / 壞豆率、各處理法 × 模型的累計（含平均壞豆機率與平均推論時間）、依處理法與依模型的合計，
-以及離線測試成績（讀自 `docs/model_eval.json`，詳見 `docs/model_comparison.md`）。
+以及離線測試成績（讀自 `docs/model_eval.json`，詳見 `model_comparison.md`）。
 
 Orin 版（`bean_classifier.py`）啟動時也會開同一個網頁介面（`WEB_ENABLED` / `WEB_PORT`），同樣可以挑模型、看統整，
 畫面左上角也會標出模型；起始模型用檔案開頭的 `VARIANT` 設定。介面程式在 `web_ui.py`，模型清單在 `variants.py`。
