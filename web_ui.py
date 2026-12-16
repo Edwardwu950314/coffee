@@ -16,6 +16,7 @@ Orin 螢幕開瀏覽器連 http://localhost:8000；手機或筆電連 http://<Or
 相容 Python 3.6。
 """
 
+import itertools
 import json
 import threading
 import time
@@ -33,6 +34,43 @@ JPEG_QUALITY = 70
 THUMB_SIZE = 96
 RECENT_LIMIT = 30
 RATE_WINDOW_S = 60
+_SEQ = itertools.count(1)  # 紀錄編號全域唯一（不同模型的紀錄合併顯示時縮圖才不會撞號）
+
+
+def _derive(snap):
+    """由 good / bad / not_found / errors 算出衍生欄位。
+    bad＝純壞豆（模型判成壞豆）；not_found、errors 另外算（它們雖然也回傳 BAD 給 Arduino，但不是模型判的）。
+    壞豆率（含）＝所有回傳 BAD 的 / 全部；壞豆率（不含）＝純壞豆 /（好豆＋純壞豆）。"""
+    good, sent_bad, nf, er = snap["good"], snap["bad"], snap["not_found"], snap["errors"]
+    real_bad = sent_bad - nf - er
+    valid = good + real_bad
+    total = good + sent_bad
+    snap.update({
+        "bad": real_bad, "total": total, "valid": valid,
+        "bad_rate": _rate(sent_bad, total),      # 含找不到豆子 / 錯誤
+        "bad_rate_excl": _rate(real_bad, valid),  # 不含
+        "avg_p_bad": (snap["p_sum"] / snap["p_n"]) if snap["p_n"] else None,
+        "avg_ms": (snap["lat_sum"] / snap["lat_n"]) if snap["lat_n"] else None,
+    })
+    return snap
+
+
+def _rate(part, total):
+    return part / total if total else 0.0
+
+
+def merge_snapshots(snaps):
+    """把數個 Stats.snapshot() 合成一份（同處理法、不同模型的統計與辨識紀錄放在同一個畫面）。"""
+    raw = {k: 0 for k in ("good", "not_found", "errors", "p_sum", "p_n", "lat_sum", "lat_n", "per_minute")}
+    raw["bad"] = 0
+    recent = []
+    for s in snaps:
+        for k in raw:
+            raw[k] += s[k] + (s["not_found"] + s["errors"] if k == "bad" else 0)  # snapshot 的 bad 已扣掉 nf/er，還原成「回傳 BAD 的數量」
+        recent.extend(s["recent"])
+    recent.sort(key=lambda r: r["time"], reverse=True)
+    raw["recent"] = recent[:RECENT_LIMIT]
+    return _derive(raw)
 
 
 class Stats:
@@ -49,7 +87,6 @@ class Stats:
         self.errors = 0     # 辨識發生例外（回傳 BAD）
         self.recent = deque(maxlen=RECENT_LIMIT)
         self.times = deque()
-        self.seq = 0
         self.p_sum = 0.0   # 已定案的豆子的壞豆機率加總（算平均用）
         self.p_n = 0
         self.lat_sum = 0.0  # 推論時間加總（毫秒）與次數（算平均用）
@@ -81,7 +118,7 @@ class Stats:
                 thumb = None
         now = time.time()
         with self._lock:
-            self.seq += 1
+            seq = next(_SEQ)
             if result == "GOOD":
                 self.good += 1
             else:
@@ -94,7 +131,7 @@ class Stats:
                 self.p_sum += p_bad
                 self.p_n += 1
             self.times.append(now)
-            self.recent.appendleft({"seq": self.seq, "bean_id": bean_id, "result": result, "p_bad": p_bad,
+            self.recent.appendleft({"seq": seq, "bean_id": bean_id, "result": result, "p_bad": p_bad,
                                     "ms": elapsed_ms, "note": note, "time": now, "thumb": thumb, "model": model})
 
     def thumb(self, seq):
@@ -109,30 +146,23 @@ class Stats:
         with self._lock:
             while self.times and now - self.times[0] > RATE_WINDOW_S:
                 self.times.popleft()
-            total = self.good + self.bad
-            return {
-                "good": self.good, "bad": self.bad, "total": total,
-                "bad_rate": (self.bad / total) if total else 0.0,
+            snap = {
+                "good": self.good, "bad": self.bad,  # bad 含找不到豆子 / 辨識錯誤（它們都回傳 BAD）；_derive 會拆出純壞豆
                 "per_minute": len(self.times) * 60.0 / RATE_WINDOW_S,
                 "not_found": self.not_found, "errors": self.errors,
                 "p_sum": self.p_sum, "p_n": self.p_n, "lat_sum": self.lat_sum, "lat_n": self.lat_n,
-                "avg_p_bad": (self.p_sum / self.p_n) if self.p_n else None,
-                "avg_ms": (self.lat_sum / self.lat_n) if self.lat_n else None,
                 "recent": [{"seq": r["seq"], "bean_id": r["bean_id"], "result": r["result"], "p_bad": r["p_bad"],
                             "ms": r["ms"], "note": r["note"], "time": r["time"], "has_thumb": r["thumb"] is not None,
                             "model": r["model"]}
                            for r in self.recent],
             }
+        return _derive(snap)
 
 
 def variants_state(variants):
     """{處理法: [(模型代號, 路徑), ...]} -> 網頁模型選單用的 {處理法: [{key, label, short}, ...]}。"""
     return {m: [{"key": k, "label": VARIANT_LABELS.get(k, k), "short": VARIANT_SHORT.get(k, k)} for k, _ in vs]
             for m, vs in variants.items()}
-
-
-def _rate(part, total):
-    return part / total if total else 0.0
 
 
 def build_summary(stats_items, current, started, methods, benchmark=(), benchmark_info=None):
@@ -150,6 +180,7 @@ def build_summary(stats_items, current, started, methods, benchmark=(), benchmar
             continue  # 沒用過的模型不列出來
         rows.append({"method": method, "variant": variant, "label": VARIANT_LABELS.get(variant, variant),
                      "total": snap["total"], "good": snap["good"], "bad": snap["bad"], "bad_rate": snap["bad_rate"],
+                     "not_found": snap["not_found"], "errors": snap["errors"], "bad_rate_excl": snap["bad_rate_excl"],
                      "avg_p_bad": snap["avg_p_bad"], "avg_ms": snap["avg_ms"], "current": (method, variant) == current,
                      "p_sum": snap["p_sum"], "p_n": snap["p_n"], "lat_sum": snap["lat_sum"], "lat_n": snap["lat_n"]})
     rows.sort(key=lambda r: (method_order.get(r["method"], 99), variant_order.get(r["variant"], 99), r["variant"]))
@@ -157,9 +188,13 @@ def build_summary(stats_items, current, started, methods, benchmark=(), benchmar
     def combine(group):
         total = sum(r["total"] for r in group)
         good = sum(r["good"] for r in group)
+        nf = sum(r["not_found"] for r in group)
+        er = sum(r["errors"] for r in group)
+        real_bad = total - good - nf - er
         p_n = sum(r["p_n"] for r in group)
         lat_n = sum(r["lat_n"] for r in group)
-        return {"total": total, "good": good, "bad": total - good, "bad_rate": _rate(total - good, total),
+        return {"total": total, "good": good, "bad": real_bad, "not_found": nf, "errors": er,
+                "bad_rate": _rate(total - good, total), "bad_rate_excl": _rate(real_bad, good + real_bad),
                 "avg_p_bad": sum(r["p_sum"] for r in group) / p_n if p_n else None,
                 "avg_ms": sum(r["lat_sum"] for r in group) / lat_n if lat_n else None}
 
@@ -205,13 +240,40 @@ def _make_handler(app):
         def _json(self, data, code=200):
             self._send(code, json.dumps(data, ensure_ascii=False), "application/json; charset=utf-8")
 
+        @staticmethod
+        def _stats_of_method(app, method):
+            """這個處理法所有模型的 Stats（app 沒有 stats_by_key 就只有目前模型）。"""
+            lock = getattr(app, "_stats_lock", None)
+            if lock is None or not hasattr(app, "stats_by_key"):
+                return [app.stats]
+            with lock:
+                found = [st for (m, _), st in app.stats_by_key.items() if m == method]
+            return found or [app.stats]
+
+        def _stats_snapshot(self, app, method, merge):
+            if not merge:
+                return app.stats.snapshot()
+            return merge_snapshots([st.snapshot() for st in self._stats_of_method(app, method)])
+
+        def _find_thumb(self, app, seq):
+            data = app.stats.thumb(seq)
+            lock = getattr(app, "_stats_lock", None)
+            if data is None and lock is not None and hasattr(app, "stats_by_key"):
+                with lock:
+                    others = list(app.stats_by_key.values())
+                for st in others:
+                    data = st.thumb(seq)
+                    if data is not None:
+                        break
+            return data
+
         def do_GET(self):
             path = self.path.split("?")[0]
             if path == "/":
                 self._send(200, PAGE, "text/html; charset=utf-8")
             elif path == "/api/state":
                 state = app.state_info()
-                state["stats"] = app.stats.snapshot()
+                state["stats"] = self._stats_snapshot(app, state["method"], "merge=1" in self.path)
                 state["server_time"] = time.time()
                 self._json(state)
             elif path == "/api/summary":
@@ -219,7 +281,7 @@ def _make_handler(app):
                 self._json(summary() if summary else {"available": False})
             elif path.startswith("/thumb/"):
                 try:
-                    data = app.stats.thumb(int(path[len("/thumb/"):]))
+                    data = self._find_thumb(app, int(path[len("/thumb/"):]))
                 except ValueError:
                     data = None
                 if data is None:
@@ -276,6 +338,9 @@ def _make_handler(app):
             elif path == "/api/reset":
                 # 電腦版（web_app）還要一併重建追蹤器讓編號歸零；Orin 版的編號由 Arduino 決定，只清統計
                 (getattr(app, "reset", None) or app.stats.reset)()
+                if body.get("all"):  # 合併顯示時：同處理法其他模型的計數也一起歸零
+                    for st in self._stats_of_method(app, app.state_info()["method"]):
+                        st.reset()
             elif path == "/api/threshold":
                 try:
                     app.set_threshold(float(body.get("value")))
@@ -331,6 +396,9 @@ main{display:grid;grid-template-columns:minmax(0,3fr) minmax(300px,2fr);gap:16px
 .count{background:var(--panel2);border-radius:10px;padding:12px;text-align:center}
 .count .n{font-size:44px;font-weight:700;line-height:1.1;font-variant-numeric:tabular-nums}
 .count .l{font-size:14px;color:var(--muted)}
+.count.nf{margin-top:10px}.count.nf .n{font-size:28px;color:var(--warn)}
+.toggle{display:flex;align-items:center;gap:8px;margin:-4px 0 10px;font-size:14px;cursor:pointer}
+.toggle input{width:20px;height:20px;accent-color:var(--accent)}
 .count.good .n{color:var(--good)} .count.bad .n{color:var(--bad)}
 .meta{display:flex;justify-content:space-between;margin-top:10px;font-size:15px;color:var(--muted)}
 .meta b{color:var(--text);font-variant-numeric:tabular-nums}
@@ -407,13 +475,15 @@ tr.cur td{background:rgba(200,145,90,.2)}
   <div class="stack">
     <section class="panel">
       <h2>統計（目前：<span id="stat-m">—</span>）</h2>
+      <label class="toggle"><input type="checkbox" id="split"> <span id="split-t"></span></label>
       <div class="counts">
         <div class="count good"><div class="n" id="n-good">0</div><div class="l">好豆 GOOD</div></div>
         <div class="count bad"><div class="n" id="n-bad">0</div><div class="l">壞豆 BAD</div></div>
       </div>
+      <div class="count nf"><div class="n" id="n-nf">0</div><div class="l">找不到豆子（另計，不算壞豆）</div></div>
       <div class="bar" aria-hidden="true"><i id="bar"></i></div>
-      <div class="meta"><span>壞豆率 <b id="rate">0%</b></span><span>總計 <b id="total">0</b> 顆</span><span><b id="pm">0</b> 顆/分</span></div>
-      <div class="meta" id="meta2"><span>找不到豆子 <b id="nf">0</b></span><span>辨識錯誤 <b id="er">0</b></span></div>
+      <div class="meta"><span>壞豆率（不含找不到）<b id="rate2">0%</b></span><span>壞豆率（含）<b id="rate">0%</b></span></div>
+      <div class="meta"><span>總計 <b id="total">0</b> 顆</span><span><b id="pm">0</b> 顆/分</span><span id="er-w">辨識錯誤 <b id="er">0</b></span></div>
     </section>
 
     <section class="panel">
@@ -470,6 +540,11 @@ tr.cur td{background:rgba(200,145,90,.2)}
 <script>
 const $ = id => document.getElementById(id);
 const NAMES = {water:"水洗", sun:"日曬", honey:"蜜處理"};
+const merged = () => !$("split").checked;  // 勾「分開」＝只看目前模型；沒勾＝同處理法所有模型合併
+$("split").checked = localStorage.getItem("splitModels") === "1";
+function splitText(){ $("split-t").textContent = $("split").checked ? "各模型分開統計（只顯示目前模型）" : "同處理法的各模型合併顯示（紀錄上會標模型）"; }
+splitText();
+$("split").onchange = () => { localStorage.setItem("splitModels", $("split").checked ? "1" : "0"); splitText(); lastSeq = ""; };
 let thDragging = false, lastSeq = "", fails = 0, curMethod = "", modelSig = "", variantShort = {}, sumTimer = null, sumLast = "";
 
 function toast(msg){ const t=$("toast"); t.textContent=msg; t.classList.add("show"); clearTimeout(toast.h); toast.h=setTimeout(()=>t.classList.remove("show"),1800); }
@@ -482,14 +557,14 @@ function light(id, state){ $(id).className = "dot " + state; }
 function render(s){
   const st = s.stats;
   $("n-good").textContent = st.good; $("n-bad").textContent = st.bad; $("total").textContent = st.total;
-  $("rate").textContent = Math.round(st.bad_rate*100) + "%";
-  $("bar").style.width = (st.bad_rate*100) + "%";
+  $("rate").textContent = pct(st.bad_rate); $("rate2").textContent = pct(st.bad_rate_excl);
+  $("bar").style.width = (st.bad_rate_excl*100) + "%";
   $("pm").textContent = st.per_minute.toFixed(1);
-  $("nf").textContent = st.not_found; $("er").textContent = st.errors;
+  $("n-nf").parentElement.style.display = $("er-w").style.display = (s.mode === "standalone" && !st.not_found && !st.errors) ? "none" : "";
+  $("n-nf").textContent = st.not_found; $("er").textContent = st.errors;
 
   const solo = s.mode === "standalone";  // 電腦版：沒有 Arduino、沒有「收到 S」的流程
   $("l-ard").parentElement.style.display = solo ? "none" : "";
-  $("meta2").style.display = solo ? "none" : "";
   if(s.hint) $("hint-video").textContent = s.hint;
   light("l-cam", s.camera_ok ? "on" : "");
   light("l-ard", s.arduino_ok ? "on" : "");
@@ -524,11 +599,11 @@ function render(s){
     b.textContent = NAMES[b.dataset.m] + (n == null ? "" : "（" + n + "）");
   });
   curMethod = s.method;
-  $("stat-m").textContent = fullName;
+  $("stat-m").textContent = merged() ? mname + "　全部模型合計" : fullName;
   $("b-pause").textContent = s.paused ? "▶ 繼續畫面" : "⏸ 暫停畫面";
   if(!thDragging){ $("th").value = s.threshold; $("th-v").textContent = s.threshold.toFixed(2); }
 
-  const top = s.method + ":" + (s.variant || "") + ":" + (st.recent.length ? st.recent[0].seq : 0);  // 換處理法 / 模型時紀錄也要重畫
+  const top = s.method + ":" + (merged() ? "*" : (s.variant || "")) + ":" + (st.recent.length ? st.recent[0].seq : 0);  // 換處理法 / 模型時紀錄也要重畫
   if(top !== lastSeq){
     lastSeq = top;
     const log = $("log");
@@ -545,7 +620,7 @@ function render(s){
 
 async function poll(){
   try{
-    const r = await fetch("/api/state",{cache:"no-store"});
+    const r = await fetch("/api/state" + (merged() ? "?merge=1" : ""),{cache:"no-store"});
     render(await r.json());
     if(fails>0){ $("stream").src = "/stream?" + Date.now(); }  // 斷線後恢復，重連影像
     fails = 0; $("offline").style.display = "none";
@@ -569,17 +644,17 @@ function renderSummary(d){
   if(key === sumLast) return;  // 沒有變化就不重畫，避免閃爍
   sumLast = key;
   const t = d.totals, usage = d.rows.length > 0;
-  let h = '<div class="kpis">' + kpi("執行時間", dur(d.uptime_s)) + kpi("總顆數", t.total) + kpi("好豆", t.good) + kpi("壞豆", t.bad) +
-    kpi("壞豆率", pct(t.bad_rate)) + kpi("目前模型", (NAMES[d.current.method] || d.current.method) + "<br>" + d.current.label) + "</div>";
+  let h = '<div class="kpis">' + kpi("執行時間", dur(d.uptime_s)) + kpi("總顆數", t.total) + kpi("好豆", t.good) + kpi("壞豆", t.bad) + kpi("找不到豆子", t.not_found + t.errors) +
+    kpi("壞豆率（不含）", pct(t.bad_rate_excl)) + kpi("壞豆率（含）", pct(t.bad_rate)) + kpi("目前模型", (NAMES[d.current.method] || d.current.method) + "<br>" + d.current.label) + "</div>";
   h += "<h3>各處理法 × 模型（本次執行累計）</h3>";
   if(usage){
-    h += tbl(["處理法", "模型", "顆數", "好豆", "壞豆", "壞豆率", "平均壞豆機率", "平均推論 ms/張"],
-      d.rows.map(r => ({cur: r.current, c: [NAMES[r.method] || r.method, r.label, r.total, r.good, r.bad, pct(r.bad_rate), pct(r.avg_p_bad), num(r.avg_ms, 1)]})), 2);
-    h += "<h3>依處理法合計</h3>" + tbl(["處理法", "顆數", "好豆", "壞豆", "壞豆率", "平均壞豆機率"],
-      d.by_method.map(r => ({c: [NAMES[r.method] || r.method, r.total, r.good, r.bad, pct(r.bad_rate), pct(r.avg_p_bad)]})), 1);
-    h += "<h3>依模型合計（跨處理法）</h3>" + tbl(["模型", "顆數", "好豆", "壞豆", "壞豆率", "平均壞豆機率", "平均推論 ms/張"],
-      d.by_variant.map(r => ({c: [r.label, r.total, r.good, r.bad, pct(r.bad_rate), pct(r.avg_p_bad), num(r.avg_ms, 1)]})), 1);
-    h += '<div class="note">這裡只統計「已定案」的豆子（每顆累積足夠次數辨識後才計入）。不同模型看的不一定是同一批豆子，差異僅供參考；要公平比較請看下面的離線測試成績。</div>';
+    h += tbl(["處理法", "模型", "顆數", "好豆", "壞豆", "找不到", "壞豆率(不含)", "壞豆率(含)", "平均壞豆機率", "平均推論 ms/張"],
+      d.rows.map(r => ({cur: r.current, c: [NAMES[r.method] || r.method, r.label, r.total, r.good, r.bad, r.not_found + r.errors, pct(r.bad_rate_excl), pct(r.bad_rate), pct(r.avg_p_bad), num(r.avg_ms, 1)]})), 2);
+    h += "<h3>依處理法合計</h3>" + tbl(["處理法", "顆數", "好豆", "壞豆", "找不到", "壞豆率(不含)", "壞豆率(含)", "平均壞豆機率"],
+      d.by_method.map(r => ({c: [NAMES[r.method] || r.method, r.total, r.good, r.bad, r.not_found + r.errors, pct(r.bad_rate_excl), pct(r.bad_rate), pct(r.avg_p_bad)]})), 1);
+    h += "<h3>依模型合計（跨處理法）</h3>" + tbl(["模型", "顆數", "好豆", "壞豆", "找不到", "壞豆率(不含)", "壞豆率(含)", "平均壞豆機率", "平均推論 ms/張"],
+      d.by_variant.map(r => ({c: [r.label, r.total, r.good, r.bad, r.not_found + r.errors, pct(r.bad_rate_excl), pct(r.bad_rate), pct(r.avg_p_bad), num(r.avg_ms, 1)]})), 1);
+    h += '<div class="note">這裡只統計「已定案」的豆子（每顆累積足夠次數辨識後才計入）。「找不到」＝畫面找不到豆子或辨識錯誤（仍回傳 BAD 給 Arduino，但不是模型判的）；壞豆率(含)＝(壞豆＋找不到)/總顆數，(不含)＝壞豆/(好豆＋壞豆)。不同模型看的不一定是同一批豆子，差異僅供參考；要公平比較請看下面的離線測試成績。</div>';
   }else{
     h += '<div class="empty">還沒有豆子定案，有資料後這裡會出現各模型的累計數據。</div>';
   }
@@ -606,7 +681,7 @@ document.addEventListener("keydown", e => { if(e.key === "Escape" && $("sum").cl
 document.querySelectorAll("[data-m]").forEach(b=> b.onclick = async ()=>{ await post("/api/method",{method:b.dataset.m}); toast("切換到 " + NAMES[b.dataset.m]); });
 $("b-pause").onclick = ()=> post("/api/pause");
 $("b-save").onclick = async ()=>{ if(await post("/api/save")) toast("已存圖到主機"); };
-$("b-reset").onclick = async ()=>{ if(confirm("確定要把目前這個模型（" + $("stat-m").textContent + "）的計數歸零嗎？（其他處理法 / 模型不受影響）")){ await post("/api/reset"); lastSeq=""; toast("已重置 " + (NAMES[curMethod]||curMethod)); } };
+$("b-reset").onclick = async ()=>{ if(confirm("確定要把「" + $("stat-m").textContent + "」的計數歸零嗎？（其他處理法不受影響）")){ await post("/api/reset", {all: merged()}); lastSeq=""; toast("已重置 " + (NAMES[curMethod]||curMethod)); } };
 $("th").oninput = e=>{ thDragging = true; $("th-v").textContent = (+e.target.value).toFixed(2); };
 $("th").onchange = async e=>{ await post("/api/threshold",{value:+e.target.value}); thDragging = false; };
 poll();
