@@ -16,11 +16,15 @@ Orin 螢幕開瀏覽器連 http://localhost:8000；手機或筆電連 http://<Or
 相容 Python 3.6。
 """
 
+import base64
+import html
 import itertools
 import json
+import os
 import threading
 import time
 from collections import deque
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from socketserver import ThreadingMixIn
 
@@ -32,7 +36,7 @@ from variants import VARIANT_LABELS, VARIANT_SHORT
 STREAM_FPS = 15
 JPEG_QUALITY = 70
 THUMB_SIZE = 96
-RECENT_LIMIT = 30
+RECENT_LIMIT = 300  # 縮圖每張約 3～5 KB，300 筆約 1 MB；超過就丟最舊的
 RATE_WINDOW_S = 60
 _SEQ = itertools.count(1)  # 紀錄編號全域唯一（不同模型的紀錄合併顯示時縮圖才不會撞號）
 
@@ -134,6 +138,11 @@ class Stats:
             self.recent.appendleft({"seq": seq, "bean_id": bean_id, "result": result, "p_bad": p_bad,
                                     "ms": elapsed_ms, "note": note, "time": now, "thumb": thumb, "model": model})
 
+    def export_recent(self):
+        """記錄的複本（含縮圖 bytes），結束時存檔用。"""
+        with self._lock:
+            return [dict(r) for r in self.recent]
+
     def thumb(self, seq):
         with self._lock:
             for item in self.recent:
@@ -227,13 +236,13 @@ def _make_handler(app):
         def log_message(self, *args):  # 不要把每個請求都印到終端機
             pass
 
-        def _send(self, code, body, content_type):
+        def _send(self, code, body, content_type, cache=False):
             if isinstance(body, str):
                 body = body.encode("utf-8")
             self.send_response(code)
             self.send_header("Content-Type", content_type)
             self.send_header("Content-Length", str(len(body)))
-            self.send_header("Cache-Control", "no-store")
+            self.send_header("Cache-Control", "max-age=86400" if cache else "no-store")  # 縮圖編號不重複，可快取
             self.end_headers()
             self.wfile.write(body)
 
@@ -287,7 +296,7 @@ def _make_handler(app):
                 if data is None:
                     self._send(404, "not found", "text/plain")
                 else:
-                    self._send(200, data, "image/jpeg")
+                    self._send(200, data, "image/jpeg", cache=True)
             elif path == "/stream":
                 self._stream()
             else:
@@ -351,6 +360,78 @@ def _make_handler(app):
             self._json({"ok": True})
 
     return Handler
+
+
+METHOD_NAMES = {"water": "水洗", "sun": "日曬", "honey": "蜜處理"}
+SESSION_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "session_logs")
+
+
+def _report_item(r):
+    if r["thumb"] is not None:
+        img = '<img src="data:image/jpeg;base64,{}" alt="豆子 {}">'.format(base64.b64encode(r["thumb"]).decode("ascii"), r["bean_id"])
+    else:
+        img = '<div class="noimg">{}</div>'.format("畫面找不到豆子" if r["note"] == "not_found" else "無影像")
+    p = "" if r["p_bad"] is None else "{}%".format(int(round(r["p_bad"] * 100)))
+    model = VARIANT_SHORT.get(r["model"], r["model"])
+    m = '<div class="m" title="{}">{}</div>'.format(html.escape(r["model"]), html.escape(model)) if r["model"] else ""
+    when = datetime.fromtimestamp(r["time"]).strftime("%H:%M:%S")
+    return ('<div class="item {res}" title="{when}">{img}<div class="t"><span>#{bid}</span><span class="r">{res}</span>'
+            '<span>{p}</span></div>{m}</div>').format(res=r["result"], when=when, img=img, bid=r["bean_id"], p=p, m=m)
+
+
+def _report_stats(snap):
+    return ('<div class="counts"><div class="count good"><div class="n">{good}</div><div class="l">好豆 GOOD</div></div>'
+            '<div class="count bad"><div class="n">{bad}</div><div class="l">壞豆 BAD</div></div></div>'
+            '<div class="count nf"><div class="n">{nf}</div><div class="l">找不到豆子（另計，不算壞豆）</div></div>'
+            '<div class="meta"><span>壞豆率（不含找不到）<b>{r2}</b></span><span>壞豆率（含）<b>{r1}</b></span></div>'
+            '<div class="meta"><span>總計 <b>{total}</b> 顆</span><span>辨識錯誤 <b>{er}</b></span></div>').format(
+        good=snap["good"], bad=snap["bad"], nf=snap["not_found"], er=snap["errors"], total=snap["total"],
+        r1="{:.1f}%".format(snap["bad_rate"] * 100), r2="{:.1f}%".format(snap["bad_rate_excl"] * 100))
+
+
+def save_session_report(app, directory=None):
+    """程式結束時把統計與最近的辨識紀錄（每個處理法最多 RECENT_LIMIT 筆，含縮圖）存成一個獨立的 HTML，外觀同網頁介面。
+    沒有任何辨識紀錄就不存。回傳檔案路徑或 None。app 需有 stats_by_key、_stats_lock、started。"""
+    with app._stats_lock:
+        items = list(app.stats_by_key.items())
+    if not any(st.total() for _, st in items):
+        return None
+    methods = []
+    for (method, _), _st in items:
+        if method not in methods:
+            methods.append(method)
+    sections = []
+    for method in methods:
+        group = [st for (m, _), st in items if m == method]
+        recent = sorted((r for st in group for r in st.export_recent()), key=lambda r: r["time"], reverse=True)[:RECENT_LIMIT]
+        snap = merge_snapshots([st.snapshot() for st in group])
+        if not snap["total"]:
+            continue
+        rows = "".join('<tr><td class="l">{}</td><td>{}</td><td>{}</td><td>{}</td><td>{}</td><td>{:.1f}%</td><td>{:.1f}%</td></tr>'.format(
+            html.escape(VARIANT_LABELS.get(v, v)), sn["total"], sn["good"], sn["bad"], sn["not_found"] + sn["errors"],
+            sn["bad_rate_excl"] * 100, sn["bad_rate"] * 100)
+            for (m, v), st in items if m == method and st.total() for sn in [st.snapshot()])
+        sections.append(
+            '<section class="panel" style="margin-bottom:16px"><h2>{name}　各模型合計</h2>{stats}'
+            '<div class="tw" style="margin-top:12px"><table><thead><tr><th class="l">模型</th><th>顆數</th><th>好豆</th><th>壞豆</th>'
+            '<th>找不到</th><th>壞豆率(不含)</th><th>壞豆率(含)</th></tr></thead><tbody>{rows}</tbody></table></div>'
+            '<h2 style="margin-top:16px">辨識紀錄（最近 {n} 筆）</h2><div class="log">{log}</div></section>'.format(
+                name=METHOD_NAMES.get(method, method), stats=_report_stats(snap), rows=rows, n=len(recent),
+                log="".join(_report_item(r) for r in recent)))
+    css = PAGE.split("<style>", 1)[1].split("</style>", 1)[0]
+    now = datetime.now()
+    started = datetime.fromtimestamp(getattr(app, "started", time.time()))
+    page = ('<!doctype html><html lang="zh-Hant"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">'
+            '<title>咖啡豆分選紀錄 {end}</title><style>{css}</style></head><body>'
+            '<header><h1>☕ 咖啡豆分選紀錄</h1><span class="light">{start} ～ {end}</span></header>'
+            '<main style="grid-template-columns:1fr">{body}</main></body></html>').format(
+        css=css, body="".join(sections), start=started.strftime("%Y-%m-%d %H:%M:%S"), end=now.strftime("%Y-%m-%d %H:%M:%S"))
+    directory = directory or SESSION_DIR
+    os.makedirs(directory, exist_ok=True)
+    path = os.path.join(directory, "辨識紀錄_{}.html".format(now.strftime("%Y%m%d_%H%M%S")))
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(page)
+    return path
 
 
 def start_web_ui(app, port=8000, host="0.0.0.0"):
@@ -418,7 +499,7 @@ button:focus-visible,input:focus-visible{outline:3px solid #7cb7ff;outline-offse
 .slider input{flex:1;height:32px;accent-color:var(--accent)}
 .slider output{min-width:48px;text-align:right;font-weight:700;font-variant-numeric:tabular-nums}
 .hint{font-size:13px;color:var(--muted);margin-top:6px}
-.log{display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:10px;grid-column:1/-1}
+.log{max-height:70vh;overflow-y:auto;display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:10px;grid-column:1/-1}
 .item{background:var(--panel2);border-radius:10px;overflow:hidden;border:2px solid var(--line)}
 .item.GOOD{border-color:var(--good)} .item.BAD{border-color:var(--bad)}
 .item img,.item .noimg{width:100%;aspect-ratio:1;object-fit:cover;display:block;background:#000}
@@ -522,7 +603,7 @@ tr.cur td{background:rgba(200,145,90,.2)}
   </div>
 
   <section class="panel log-wrap" style="grid-column:1/-1">
-    <h2>最近辨識紀錄</h2>
+    <h2>辨識紀錄（最近 300 筆，可捲動）</h2>
     <div class="log" id="log"><div class="empty">尚無紀錄</div></div>
   </section>
 </main>

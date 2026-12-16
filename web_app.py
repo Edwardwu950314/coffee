@@ -29,7 +29,7 @@ from PIL import Image
 from beans import Tracker, crop_square, draw_banner, find_beans
 from predict import CROP_SIZE, METHODS, VARIANT_LABELS, VARIANT_TAGS, Predictor, list_variants
 from variants import load_benchmark
-from web_ui import Stats, build_summary, start_web_ui, variants_state
+from web_ui import Stats, build_summary, save_session_report, start_web_ui, variants_state
 
 ROTATIONS = {90: cv2.ROTATE_90_CLOCKWISE, 180: cv2.ROTATE_180, 270: cv2.ROTATE_90_COUNTERCLOCKWISE}
 METHOD_KEYS = {"1": 0, "2": 1, "3": 2}  # 與網頁介面約定的按鍵：1 水洗 / 2 日曬 / 3 蜜處理
@@ -293,6 +293,12 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        try:
+            path = save_session_report(app)
+            if path:
+                print("辨識紀錄已存到：{}".format(path))
+        except Exception as error:
+            print("辨識紀錄存檔失敗：{}".format(error))
         app.close()
 
 

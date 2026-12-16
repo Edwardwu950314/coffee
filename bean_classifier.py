@@ -29,7 +29,7 @@ from dataset import PROJECT_ROOT, build_transform
 from model import load_checkpoint
 from beans import Tracker, crop_square, draw_banner, find_beans
 from variants import VARIANT_LABELS, VARIANT_TAGS, list_variants, load_benchmark
-from web_ui import Stats, build_summary, start_web_ui, variants_state
+from web_ui import Stats, build_summary, save_session_report, start_web_ui, variants_state
 
 # 網頁介面：Orin 螢幕開瀏覽器連 http://localhost:WEB_PORT，其他裝置連 http://<Orin 的 IP>:WEB_PORT。不需要就改成 False。
 WEB_ENABLED = True
@@ -571,6 +571,12 @@ def main():
     except KeyboardInterrupt:
         pass
     finally:
+        try:
+            path = save_session_report(controls)
+            if path:
+                print("辨識紀錄已存到：{}".format(path))
+        except Exception as error:  # 存檔失敗不能擋住後面的清理
+            print("辨識紀錄存檔失敗：{}".format(error))
         link.disconnect()
         vision.close()
         camera.close()

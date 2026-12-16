@@ -25,3 +25,6 @@ VOCdevkit/
 # 大型檔案與截圖（不進版本控制）
 *.mp4
 capture_*.png
+
+# 結束時自動存的辨識紀錄
+session_logs/
