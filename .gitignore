@@ -28,3 +28,4 @@ capture_*.png
 
 # 結束時自動存的辨識紀錄
 session_logs/
+captures/

@@ -340,6 +340,10 @@ def _make_handler(app):
                     return self._json({"ok": False, "error": "not supported"}, 400)
                 # 同 /api/method：載入模型要幾秒，丟到背景做
                 threading.Thread(target=select, args=(body.get("method"), body.get("variant")), daemon=True).start()
+            elif path == "/api/capture":
+                setter = getattr(app, "set_capture_label", None)
+                if setter is None or not setter(body.get("label") or None):
+                    return self._json({"ok": False, "error": "not supported"}, 400)
             elif path == "/api/pause":
                 app.handle_key(" ")
             elif path == "/api/save":
@@ -591,6 +595,16 @@ tr.cur td{background:rgba(200,145,90,.2)}
       <div class="hint">壞豆機率 ≥ 門檻就判 BAD。調低＝寧可錯殺也不漏抓；只影響之後的豆子。</div>
     </section>
 
+    <section class="panel" id="cap-panel" style="display:none">
+      <h2>現場拍攝存圖（目前：<span id="cap-now">不存</span>）</h2>
+      <div class="seg" role="group" aria-label="存圖標籤">
+        <button data-c="">不存</button>
+        <button data-c="good">存為好豆</button>
+        <button data-c="bad">存為壞豆</button>
+      </div>
+      <div class="hint" id="cap-hint"></div>
+    </section>
+
     <section class="panel">
       <h2>控制</h2>
       <div class="row">
@@ -680,6 +694,15 @@ function render(s){
     b.textContent = NAMES[b.dataset.m] + (n == null ? "" : "（" + n + "）");
   });
   curMethod = s.method;
+  const capOn = s.capture_label !== undefined;  // app 有提供存圖功能才顯示
+  $("cap-panel").style.display = capOn ? "" : "none";
+  if(capOn){
+    document.querySelectorAll("[data-c]").forEach(b => b.classList.toggle("active", b.dataset.c === s.capture_label));
+    $("cap-now").textContent = s.capture_label === "good" ? "好豆" : s.capture_label === "bad" ? "壞豆" : "不存";
+    $("cap-hint").textContent = s.capture_label
+      ? "存到 " + s.capture_root + "/" + s.method + "_" + s.capture_label + "_日期/，已存 " + s.capture_count + " 張。一次只放同一類豆子；標籤是你選的，不是模型判的。"
+      : "選了才會存整張畫面；一次只放同一類豆子，換類別或處理法時記得切換。已存 " + s.capture_count + " 張。";
+  }
   $("stat-m").textContent = merged() ? mname + "　全部模型合計" : fullName;
   $("b-pause").textContent = s.paused ? "▶ 繼續畫面" : "⏸ 暫停畫面";
   if(!thDragging){ $("th").value = s.threshold; $("th-v").textContent = s.threshold.toFixed(2); }
@@ -760,6 +783,7 @@ $("sum").onclick = e => { if(e.target === $("sum")) closeSummary(); };
 document.addEventListener("keydown", e => { if(e.key === "Escape" && $("sum").classList.contains("open")) closeSummary(); });
 
 document.querySelectorAll("[data-m]").forEach(b=> b.onclick = async ()=>{ await post("/api/method",{method:b.dataset.m}); toast("切換到 " + NAMES[b.dataset.m]); });
+document.querySelectorAll("[data-c]").forEach(b => b.onclick = async () => { if(await post("/api/capture", {label: b.dataset.c})) toast("存圖：" + b.textContent); });
 $("b-pause").onclick = ()=> post("/api/pause");
 $("b-save").onclick = async ()=>{ if(await post("/api/save")) toast("已存圖到主機"); };
 $("b-reset").onclick = async ()=>{ if(confirm("確定要把「" + $("stat-m").textContent + "」的計數歸零嗎？（其他處理法不受影響）")){ await post("/api/reset", {all: merged()}); lastSeq=""; toast("已重置 " + (NAMES[curMethod]||curMethod)); } };

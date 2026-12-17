@@ -72,8 +72,10 @@ BAD_THRESHOLD = 0.5
 # 要與 prepare_dataset.py 的 --size 相同（訓練時裁出的豆子小圖大小）。
 CROP_SIZE = 256
 
-# 設成資料夾路徑（例如 "captures"）就會把每張辨識用的照片存下來，方便檢查拍照時機與蒐集訓練資料。
-SAVE_DIR = None
+# 蒐集訓練資料用：在網頁上選「存為好豆 / 存為壞豆」後，每顆豆子辨識時會把整張相機畫面存到
+#   SAVE_DIR/<處理法>_<good|bad>_<YYYYMMDD>/<YYYYMMDD>_<編號>_<毫秒時間>.jpg
+# 標籤是你在網頁上選的（一次只放同一類豆子），不是模型判的；網頁選「不存」就不會存。找不到豆子的那幾次不存。
+SAVE_DIR = "captures"
 
 # 從收到 S 到送出結果超過這個秒數就印出警告。
 SLOW_WARNING_S = 1.0
@@ -294,6 +296,8 @@ class Controls:
         self.frozen = None
         self.frozen_tag = ""
         self.quit = threading.Event()
+        self.capture_label = None       # None＝不存；"good" / "bad"＝把辨識用的畫面存成這個標籤（網頁介面切換）
+        self.capture_count = 0
         self._watch(self.model)
 
     def stats_for(self, method, variant):
@@ -318,6 +322,13 @@ class Controls:
     def handle_key(self, key):
         self.handle(key)
 
+    def set_capture_label(self, label):
+        if label not in (None, "good", "bad"):
+            return False
+        self.capture_label = label
+        print("存圖標籤：{}".format(label or "不存"))
+        return True
+
     def set_threshold(self, value):
         self.threshold = min(max(value, 0.0), 1.0)
         print("壞豆門檻：{:.2f}".format(self.threshold))
@@ -331,6 +342,9 @@ class Controls:
             "model_label": VARIANT_LABELS.get(self.model.variant, self.model.variant),
             "variants": variants_state(self.variants),
             "has_summary": True,
+            "capture_label": self.capture_label or "",
+            "capture_count": self.capture_count,
+            "capture_root": SAVE_DIR,
             "loading": self.loading,
             "paused": self.paused,
             "threshold": self.threshold,
@@ -489,9 +503,18 @@ def classify_worker(controls, jobs, link):
         print("豆子 {} -> {}{}，耗時 {:.0f} ms{}{}".format(bean_id, result, shown, elapsed * 1000, slow, status))
         controls.stats_for(model.method, model.variant).add(bean_id, result, p_bad, image, elapsed * 1000, note, model=model.variant)
 
-        if SAVE_DIR and frame is not None:
-            filename = "{:05d}_{}_{}.jpg".format(bean_id, result, int(time.time() * 1000))
-            cv2.imwrite(os.path.join(SAVE_DIR, filename), frame)
+        label = controls.capture_label
+        if label and frame is not None and image is not None:
+            try:
+                now = time.time()
+                date = time.strftime("%Y%m%d", time.localtime(now))
+                folder = os.path.join(SAVE_DIR, "{}_{}_{}".format(model.method, label, date))
+                os.makedirs(folder, exist_ok=True)
+                # 檔名帶日期（prepare_dataset.py 靠它分組），不放模型判的結果（不能當標籤）
+                if cv2.imwrite(os.path.join(folder, "{}_{:05d}_{}.jpg".format(date, bean_id, int(now * 1000))), frame):
+                    controls.capture_count += 1
+            except Exception as error:  # 存圖失敗不能影響分選
+                print("存圖失敗：{}".format(error))
 
 
 def show_preview(controls):
@@ -511,9 +534,6 @@ def show_preview(controls):
 
 
 def main():
-    if SAVE_DIR:
-        os.makedirs(SAVE_DIR, exist_ok=True)
-
     model = load_model()
     camera = LatestFrameCamera(CAMERA_SOURCE, CAMERA_BACKEND)
     vision = Vision(camera)
