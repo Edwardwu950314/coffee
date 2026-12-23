@@ -174,7 +174,9 @@ class BeanModel:
         if path is None:
             raise FileNotFoundError("找不到模型 {} / {}（models/ 底下沒有對應的 best.pth），請先訓練：python train.py --method {}".format(method, variant, method))
         self.device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        self.model, self.class_names, image_size = load_checkpoint(path, self.device)
+        # Base（timm）模型的權重很大，在 GPU 上改用半精度，Jetson 才放得下
+        self.half = self.device.type == "cuda" and variant.startswith("convnextv2")
+        self.model, self.class_names, image_size = load_checkpoint(path, self.device, half=self.half)
         self.transform = build_transform(image_size, train=False)
         self.bad_index = self.class_names.index("bad")
         self.on_latency = None  # 每次推論完呼叫 on_latency(毫秒)，網頁統整用來算平均推論時間
@@ -184,6 +186,8 @@ class BeanModel:
         """image 是已經裁成方形的單顆豆子（PIL），回傳它是壞豆的機率。"""
         started = time.perf_counter()
         x = self.transform(image).unsqueeze(0).to(self.device)
+        if self.half:
+            x = x.half()
         result = torch.softmax(self.model(x), dim=1)[0, self.bad_index].item()  # .item() 會等 GPU 算完，時間才準
         if self.on_latency:
             self.on_latency((time.perf_counter() - started) * 1000.0)
@@ -382,6 +386,12 @@ class Controls:
             return True
         except FileNotFoundError as error:
             print(error)
+            return False
+        except RuntimeError as error:  # 多半是 GPU 記憶體不足：保留原本的模型繼續跑，不要讓切換的執行緒直接掛掉
+            print("切換到 {} / {} 失敗（記憶體不足？），繼續使用原本的模型：{}".format(method, variant, str(error).splitlines()[0]))
+            gc.collect()
+            if torch.cuda.is_available():
+                torch.cuda.empty_cache()
             return False
         finally:
             self.loading = False

@@ -86,13 +86,13 @@ def save_checkpoint(path, model, class_names, image_size, **extra):
     }, path)
 
 
-def load_checkpoint(path, device, class_names=None, image_size=224):
+def load_checkpoint(path, device, class_names=None, image_size=224, half=False):
     """
     載入 save_checkpoint() 存的檔案，回傳 (model, class_names, image_size)。
     也相容舊版只存 state_dict 的權重檔：那種檔案沒有類別名稱，必須由呼叫端提供 class_names。
     """
     # weights_only=True 是比較安全的載入方式（不會執行檔案裡夾帶的任意程式碼）
-    ckpt = torch.load(path, map_location=device, weights_only=True)
+    ckpt = torch.load(path, map_location="cpu", weights_only=True)  # 先放 CPU，避免權重在 GPU 上多佔一份（Jetson 記憶體有限）
     if "model_state" in ckpt:
         state_dict = ckpt["model_state"]
         class_names = ckpt["class_names"]
@@ -106,6 +106,8 @@ def load_checkpoint(path, device, class_names=None, image_size=224):
 
     model = CoffeeBeanClassifier(num_classes=len(class_names), pretrained=False, arch=arch)
     model.load_state_dict(state_dict)  # 把訓練好的權重灌進模型架構裡
+    if half:
+        model.half()  # 半精度：記憶體減半（先在 CPU 轉，再搬上 GPU）；Base 模型用，數值與 fp32 幾乎相同
     model.to(device).eval()  # 推論模式
     return model, class_names, image_size
 
