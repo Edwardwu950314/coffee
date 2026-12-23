@@ -99,7 +99,7 @@ python web_app.py --lan                             # 同網路的手機 / 筆�
 啟動後自動開啟瀏覽器（`http://localhost:8000`，`--port` 可改、`--no-browser` 不自動開）。畫面有即時影像、好壞豆統計、
 處理法切換、模型切換、壞豆門檻滑桿、暫停 / 存圖 / 重置、最近辨識紀錄、數據統整。每顆豆子累積 `--samples` 次辨識後定案並計入統計，同一顆不會重複計算。
 
-**挑選模型**：每種處理法可以挑不同的模型（原始部署中的、`r18`、`r18_dyn`、`convnext`、`convnext_dyn`，`models/` 底下找得到的才會出現）。
+**挑選模型**：每種處理法可以挑不同的模型（原始部署中的、`r18`、`r18_dyn`、`convnext`、`convnext_dyn`、`convnext_light`、`convnextv2`、`convnextv2_dyn`，`models/` 底下找得到的才會出現）。
 網頁的「模型」面板可隨時切換，起始模型用 `--variant` 指定（例如 `python web_app.py --method sun --variant r18_dyn`）。
 目前用的模型會標在影像左上角（也會出現在存圖和辨識紀錄的縮圖上）；各模型的統計分開累計。命令列預測也可以選：`python predict.py --method sun --variant convnext_dyn`，輸出圖標題會註明模型。
 
@@ -121,3 +121,10 @@ Orin 版（`bean_classifier.py`）啟動時也會開同一個網頁介面（`WEB
 - **同一顆豆子若連拍多張**，照片可能同時落在 train 與 test，測試分數會偏高。建議每顆豆子只拍一張，或日後以「豆子編號」為單位切分。
 - 資料只有兩天、同一種背景，換拍攝環境（光線、背景紙、手機）時準確率可能下降，建議另拍一批新環境的照片驗證。
 - 測試集 202 張，單類錯 1 張約 1%，數字有些波動屬正常。
+
+## ConvNeXt V2 Base 與輕量增強
+
+- `--arch convnextv2_base`：timm 的 `convnextv2_base.fcmae_ft_in22k_in1k`，要先 `pip install timm`。建議設定：`--lr 1e-4 --layer-decay 0.75 --drop-path 0.2 --epochs 40`。
+- `--light-aug`：輕量資料增強（翻轉、90° 旋轉、±5% 平移、±10% 縮放、很輕的顏色調整），模型代號 `convnext_light`。
+- `python cv_compare.py --method water --folds 5`：5-fold 交叉驗證比較 Tiny 與 Base（平均 ± 標準差、逐 fold 配對），結果在 `runs/cv/`。
+- 上傳到 Orin：整個 `deploy_orin/` 資料夾，模型在 `deploy_orin/models/<處理法>[_<模型代號>]/best.pth`；Base 需要 Orin 先裝 timm。

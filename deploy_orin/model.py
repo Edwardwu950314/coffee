@@ -3,12 +3,16 @@ import torch.nn as nn
 from torchvision import models  # torchvision 內建很多常見的模型架構，這裡用它拿現成的 ResNet18
 
 
+# arch 代號 -> timm 的權重名稱
+TIMM_ARCHS = {"convnextv2_base": "convnextv2_base.fcmae_ft_in22k_in1k"}
+
+
 class CoffeeBeanClassifier(nn.Module):
     """
     影像分類模型：輸入一張咖啡豆照片，輸出它屬於各個缺陷類別的分數。
     """
 
-    def __init__(self, num_classes=2, pretrained=True, arch="resnet50", dropout=0.0):
+    def __init__(self, num_classes=2, pretrained=True, arch="resnet50", dropout=0.0, drop_path=0.0):
         super().__init__()
         self.arch = arch
 
@@ -22,6 +26,13 @@ class CoffeeBeanClassifier(nn.Module):
             net = models.efficientnet_b0(weights=weights)
             self.backbone = nn.Sequential(net.features, net.avgpool)
             feat_dim = net.classifier[1].in_features
+        elif arch in TIMM_ARCHS:
+            # ConvNeXt V2 Base（ImageNet-22K 預訓練後再用 1K 微調）。torchvision 沒有，改用 timm。
+            # num_classes=0：拿掉 1000 類分類層，輸出已含最後的 LayerNorm 並攤平的 (批次, 1024) 特徵。
+            # drop_path：訓練時隨機跳過部分殘差區塊（stochastic depth），大模型防 overfitting 的主力；推論時自動關閉。
+            import timm  # 只有用到這類模型才需要 timm，舊模型不受影響
+            self.backbone = timm.create_model(TIMM_ARCHS[arch], pretrained=pretrained, num_classes=0, drop_path_rate=drop_path)
+            feat_dim = self.backbone.num_features
         elif arch == "convnext_tiny":
             net = models.convnext_tiny(weights=weights)
             # classifier = [LayerNorm2d, Flatten, Linear(768, 1000)]。

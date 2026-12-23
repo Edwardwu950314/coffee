@@ -18,7 +18,7 @@ import torch.optim as optim
 from torch.utils.data import DataLoader
 
 from dataset import PROJECT_ROOT, ImageListDataset, build_transform, load_split
-from model import CoffeeBeanClassifier, save_checkpoint
+from model import TIMM_ARCHS, CoffeeBeanClassifier, save_checkpoint
 
 
 def set_seed(seed):
@@ -61,6 +61,31 @@ def metrics_from_cm(cm):
         "recall": recall,
         "f1": f1,
     }
+
+
+def build_param_groups(model, lr, weight_decay, layer_decay):
+    """
+    Layer-wise LR decay：越靠近輸入的層學習率越小（lr × layer_decay^離分類頭的層數），
+    讓預訓練學到的底層特徵不會被一下子改壞，分類頭則用完整的 lr。
+    分 6 層：stem=0、四個 stage=1~4、head（最後 LayerNorm + 分類層）=5。
+    bias 與 LayerNorm 的一維參數不做 weight decay（大模型微調的慣例）。
+    """
+    def layer_id(name):
+        if name.startswith("backbone.stem"):
+            return 0
+        if name.startswith("backbone.stages."):
+            return int(name.split(".")[2]) + 1
+        return 5
+
+    groups = {}
+    for name, p in model.named_parameters():
+        if not p.requires_grad:
+            continue
+        lid = layer_id(name)
+        wd = 0.0 if p.ndim <= 1 else weight_decay
+        g = groups.setdefault((lid, wd), {"params": [], "lr": lr * layer_decay ** (5 - lid), "weight_decay": wd})
+        g["params"].append(p)
+    return list(groups.values())
 
 
 def run_epoch(model, loader, criterion, device, num_classes, optimizer=None, scaler=None):
@@ -148,9 +173,9 @@ def plot_curves(history, save_path):
 
 def describe_model(args):
     """這次訓練的是哪個模型：代號（對得上 models/<method>_<代號>/）與顯示名稱，寫進 config.json / timing.json / report.txt。"""
-    names = {"resnet18": "ResNet18", "resnet50": "ResNet50", "efficientnet_b0": "EfficientNet-B0", "convnext_tiny": "ConvNeXt-Tiny"}
+    names = {"resnet18": "ResNet18", "resnet50": "ResNet50", "efficientnet_b0": "EfficientNet-B0", "convnext_tiny": "ConvNeXt-Tiny", "convnextv2_base": "ConvNeXtV2-Base"}
     variant = args.deploy_name or ("(not deployed)" if args.no_deploy else "default")  # default = 這次會蓋掉 models/<method>/best.pth
-    return {"variant": variant, "model_label": names.get(args.arch, args.arch) + ("＋動態增強" if args.dynamic_aug else "")}
+    return {"variant": variant, "model_label": names.get(args.arch, args.arch) + ("＋輕量增強" if args.light_aug else "") + ("＋動態增強" if args.dynamic_aug else "")}
 
 
 def write_report(path, class_names, results, model_line=None):
@@ -235,7 +260,11 @@ def main():
     parser.add_argument("--lr", type=float, default=1e-4)       # learning rate：每次調整參數的步伐大小
     parser.add_argument("--img-size", type=int, default=224)    # 圖片統一縮放成幾 x 幾
     parser.add_argument("--arch", type=str, default="resnet18",
-                        choices=["resnet18", "resnet50", "efficientnet_b0", "convnext_tiny"])  # backbone 架構
+                        choices=["resnet18", "resnet50", "efficientnet_b0", "convnext_tiny", "convnextv2_base"])  # backbone 架構
+    parser.add_argument("--drop-path", type=float, default=0.0,
+                        help="Stochastic depth rate (only for timm models such as convnextv2_base; suggest 0.2~0.3)")
+    parser.add_argument("--layer-decay", type=float, default=1.0,
+                        help="Layer-wise LR decay (only for convnextv2_base; 1.0 = off, suggest 0.7~0.8)")
     parser.add_argument("--dropout", type=float, default=0.5)          # 分類頭前的 Dropout 比例
     parser.add_argument("--weight-decay", type=float, default=0.05)    # 參數懲罰強度，越大越抑制 overfitting
     parser.add_argument("--label-smoothing", type=float, default=0.1)  # 標籤平滑：不讓模型對答案過度自信
@@ -246,6 +275,8 @@ def main():
     parser.add_argument("--device", type=str, default="auto")   # 用 CPU 還是 GPU 訓練
     parser.add_argument("--dynamic-aug", action="store_true",
                         help="Add conveyor-style augmentation (motion blur, downscale, JPEG, noise) to training")
+    parser.add_argument("--light-aug", action="store_true",
+                        help="Light augmentation: flips, 90-degree rotation, slight scale/translate, very mild color jitter")
     parser.add_argument("--deploy-name", type=str, default=None,
                         help="Copy best weights to models/<method>_<name>/best.pth instead of models/<method>/best.pth")
     parser.add_argument("--no-deploy", action="store_true",
@@ -269,11 +300,11 @@ def main():
 
     # 每次訓練都存到獨立的資料夾，不會覆蓋上一次的結果，方便比較不同實驗
     # 資料夾名稱後面接模型名稱（有 --deploy-name 就用它，否則用 backbone[_dyn]），一眼就看得出是哪個模型的紀錄
-    run_suffix = args.deploy_name or (args.arch + ("_dyn" if args.dynamic_aug else ""))
+    run_suffix = args.deploy_name or (args.arch + ("_light" if args.light_aug else "") + ("_dyn" if args.dynamic_aug else ""))
     out_dir = args.out_dir or PROJECT_ROOT / "runs" / args.method / f"{datetime.now().strftime('%Y%m%d-%H%M%S')}_{run_suffix}"
     out_dir.mkdir(parents=True, exist_ok=True)
     model_info = describe_model(args)
-    model_line = f"{model_info['model_label']}  (variant={model_info['variant']}, arch={args.arch}, dynamic_aug={args.dynamic_aug}, method={args.method})"
+    model_line = f"{model_info['model_label']}  (variant={model_info['variant']}, arch={args.arch}, dynamic_aug={args.dynamic_aug}, light_aug={args.light_aug}, method={args.method})"
     with open(out_dir / "config.json", "w", encoding="utf-8") as f:
         json.dump({**{k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}, **model_info}, f, indent=2, ensure_ascii=False)
 
@@ -283,7 +314,7 @@ def main():
     print(f"Outputs: {out_dir}")
 
     # 建立訓練集（會做資料增強）跟驗證/測試集（不做資料增強，維持穩定評估標準）
-    train_dataset = ImageListDataset(splits["train"], build_transform(args.img_size, train=True, dynamic_aug=args.dynamic_aug))
+    train_dataset = ImageListDataset(splits["train"], build_transform(args.img_size, train=True, dynamic_aug=args.dynamic_aug, light_aug=args.light_aug))
     eval_transform = build_transform(args.img_size, train=False)
     val_dataset = ImageListDataset(splits["val"], eval_transform)
     test_dataset = ImageListDataset(splits["test"], eval_transform)
@@ -300,8 +331,11 @@ def main():
     test_loader = DataLoader(test_dataset, shuffle=False, **loader_kwargs)
 
     # 建立模型，並搬到指定的裝置（CPU 或 GPU）上
-    model = CoffeeBeanClassifier(num_classes=num_classes, arch=args.arch,
-                                 dropout=args.dropout).to(device)
+    is_timm = args.arch in TIMM_ARCHS
+    if (args.drop_path or args.layer_decay != 1.0) and not is_timm:
+        print(f"Note: --drop-path / --layer-decay only apply to {list(TIMM_ARCHS)}; ignored for {args.arch}.")
+    model = CoffeeBeanClassifier(num_classes=num_classes, arch=args.arch, dropout=args.dropout,
+                                 drop_path=args.drop_path if is_timm else 0.0).to(device)
 
     # loss 函式：CrossEntropyLoss 是分類任務最常用的損失函數。
     # 類別權重：圖片越少的類別權重越高，避免模型只顧著猜「圖片多的類別」。
@@ -314,7 +348,11 @@ def main():
 
     # optimizer：根據 loss.backward() 算出來的梯度，實際去調整模型參數
     # weight_decay 是一種讓參數不要長得太誇張的正則化手法，避免 overfitting
-    optimizer = optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    if is_timm and args.layer_decay != 1.0:
+        param_groups = build_param_groups(model, args.lr, args.weight_decay, args.layer_decay)
+    else:
+        param_groups = model.parameters()
+    optimizer = optim.AdamW(param_groups, lr=args.lr, weight_decay=args.weight_decay)
 
     # scheduler：如果驗證 loss 連續 3 個 epoch 都沒進步，就自動把 learning rate 減半，
     # 讓模型在快收斂時用更小的步伐微調，避免一直在最佳解附近震盪。
@@ -335,7 +373,7 @@ def main():
         train_m, val_m = metrics_from_cm(train_cm), metrics_from_cm(val_cm)
         row = {
             "epoch": epoch,
-            "lr": optimizer.param_groups[0]["lr"],
+            "lr": max(g["lr"] for g in optimizer.param_groups),  # 有 layer decay 時記錄最大的（分類頭）
             "train_loss": train_loss,
             "train_acc": train_m["accuracy"],
             "val_loss": val_loss,
@@ -410,6 +448,11 @@ def main():
         shutil.copy2(out_dir / "best.pth", final_path)
         print(f"Deployed model: {final_path}")
     print(f"Saved report:  {report_path}")
+    # 機器可讀的最終指標，cv_compare.py 之類的腳本直接讀這個
+    with open(out_dir / "metrics.json", "w", encoding="utf-8") as f:
+        json.dump({split: {"loss": loss, "accuracy": float(m["accuracy"]), "macro_f1": float(m["macro_f1"]),
+                           "recall": [float(x) for x in m["recall"]], "best_epoch": best_epoch}
+                   for split, (loss, cm) in results.items() for m in [metrics_from_cm(cm)]}, f, indent=2)
     elapsed = time.perf_counter() - start_time
     with open(out_dir / "timing.json", "w", encoding="utf-8") as f:
         json.dump({**model_info, "total_seconds": round(elapsed, 1), "best_epoch": best_epoch, "epochs_run": epoch}, f, indent=2, ensure_ascii=False)

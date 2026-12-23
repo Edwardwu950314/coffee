@@ -128,12 +128,38 @@ class RandomGaussianNoise:
         return (tensor + torch.randn_like(tensor) * std).clamp(0.0, 1.0)
 
 
-def build_transform(image_size, train, dynamic_aug=False):
+class RandomRotate90:
+    """隨機轉 0 / 90 / 180 / 270 度（不插值，不會產生黑角或模糊）。咖啡豆沒有固定方向，這樣的旋轉完全合理。"""
+
+    def __call__(self, img):
+        k = random.randint(0, 3)
+        return img if k == 0 else img.transpose({1: Image.ROTATE_90, 2: Image.ROTATE_180, 3: Image.ROTATE_270}[k])
+
+
+def build_transform(image_size, train, dynamic_aug=False, light_aug=False):
     """
     訓練與推論共用同一個函式建立前處理，確保兩邊的 resize 大小、正規化數值永遠一致。
     dynamic_aug=True（只在 train=True 時有效）會額外模擬輸送帶上的動態模糊、串流壓縮與雜訊；
     False 時訓練 transform 與加入此功能之前完全相同。
     """
+    if train and light_aug:
+        # 輕量增強：翻轉、90° 旋轉、輕微縮放與平移，顏色只做很小的調整（比預設少了大角度旋轉、大幅裁切與隨機遮擋）
+        steps = [
+            transforms.Resize((image_size, image_size)),
+            transforms.RandomHorizontalFlip(),
+            transforms.RandomVerticalFlip(),
+            RandomRotate90(),
+            transforms.RandomAffine(degrees=0, translate=(0.05, 0.05), scale=(0.9, 1.1)),  # 平移最多 5%、縮放 ±10%
+            transforms.ColorJitter(brightness=0.1, contrast=0.1, saturation=0.05, hue=0.01),
+        ]
+        if dynamic_aug:
+            steps += [RandomMotionBlur(), RandomGaussianBlur(), RandomDownscale(), RandomJPEG()]
+        steps.append(transforms.ToTensor())
+        if dynamic_aug:
+            steps.append(RandomGaussianNoise())
+        steps.append(transforms.Normalize(mean=IMAGENET_MEAN, std=IMAGENET_STD))
+        return transforms.Compose(steps)
+
     if train:
         # 訓練用：故意加入隨機變化（資料增強 / augmentation），
         # 讓模型看到「同一顆豆子的不同角度、大小、亮度版本」，避免死記照片、提升泛化能力。

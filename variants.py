@@ -11,9 +11,13 @@ BENCHMARK_FILE = ROOT / "docs" / "model_eval.json"  # 離線測試成績（網�
 
 # 預設的模型放在 models/<method>/best.pth（key = "default"），其他的放在 models/<method>_<name>/best.pth（key = <name>）。
 VARIANT_LABELS = {"default": "原始（部署中）", "r18": "ResNet18", "r18_dyn": "ResNet18＋動態增強",
-                  "convnext": "ConvNeXt-Tiny", "convnext_dyn": "ConvNeXt-Tiny＋動態增強"}
-VARIANT_SHORT = {"default": "原始", "r18": "R18", "r18_dyn": "R18+動態", "convnext": "CNX", "convnext_dyn": "CNX+動態"}
-VARIANT_TAGS = {"default": "original", "r18": "r18", "r18_dyn": "r18+dyn", "convnext": "convnext", "convnext_dyn": "convnext+dyn"}  # 標在畫面上用（cv2 畫不出中文）
+                  "convnext": "ConvNeXt-Tiny", "convnext_dyn": "ConvNeXt-Tiny＋動態增強",
+                  "convnext_light": "ConvNeXt-Tiny＋輕量增強",
+                  "convnextv2": "ConvNeXtV2-Base", "convnextv2_dyn": "ConvNeXtV2-Base＋動態增強"}
+VARIANT_SHORT = {"default": "原始", "r18": "R18", "r18_dyn": "R18+動態", "convnext": "CNX", "convnext_dyn": "CNX+動態",
+                 "convnext_light": "CNX+輕量", "convnextv2": "CNXv2-B", "convnextv2_dyn": "CNXv2-B+動態"}
+VARIANT_TAGS = {"default": "original", "r18": "r18", "r18_dyn": "r18+dyn", "convnext": "convnext", "convnext_dyn": "convnext+dyn",
+                "convnext_light": "convnext+light", "convnextv2": "cnxv2-base", "convnextv2_dyn": "cnxv2-base+dyn"}  # 標在畫面上用（cv2 畫不出中文）
 
 
 def list_variants(method):
