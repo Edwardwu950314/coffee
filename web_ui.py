@@ -608,11 +608,11 @@ tr.cur td{background:rgba(200,145,90,.2)}
     <section class="panel">
       <h2>控制</h2>
       <div class="row">
-        <button id="b-pause">⏸ 暫停畫面</button>
+        <button id="b-pause">⏸ 暫停</button>
         <button id="b-save">📷 存圖</button>
         <button id="b-reset">↺ 重置計數</button>
       </div>
-      <div class="hint">暫停只凍結畫面，辨識與 Arduino 通訊不受影響。</div>
+      <div class="hint">暫停會凍結畫面並停止偵測與辨識；Orin 版暫停中收到 Arduino 的拍照通知會忽略（不辨識、不回覆、不計數）。</div>
     </section>
   </div>
 
@@ -704,7 +704,7 @@ function render(s){
       : "選了才會存整張畫面；一次只放同一類豆子，換類別或處理法時記得切換。已存 " + s.capture_count + " 張。";
   }
   $("stat-m").textContent = merged() ? mname + "　全部模型合計" : fullName;
-  $("b-pause").textContent = s.paused ? "▶ 繼續畫面" : "⏸ 暫停畫面";
+  $("b-pause").textContent = s.paused ? "▶ 繼續" : "⏸ 暫停";
   if(!thDragging){ $("th").value = s.threshold; $("th-v").textContent = s.threshold.toFixed(2); }
 
   const top = s.method + ":" + (merged() ? "*" : (s.variant || "")) + ":" + (st.recent.length ? st.recent[0].seq : 0);  // 換處理法 / 模型時紀錄也要重畫

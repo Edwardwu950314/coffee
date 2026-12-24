@@ -220,11 +220,15 @@ class Vision:
         self._lock = threading.Lock()
         self._frame = None
         self._running = True
+        self.paused = False  # 暫停時不偵測 / 追蹤（由 Controls 設定）
         self._thread = threading.Thread(target=self._loop, daemon=True)
         self._thread.start()
 
     def _loop(self):
         while self._running:
+            if self.paused:
+                time.sleep(0.05)
+                continue
             frame = self.camera.read()
             if frame is None:
                 time.sleep(0.01)
@@ -278,7 +282,7 @@ class Vision:
 
 
 class Controls:
-    """終端機按鍵：1 水洗 / 2 日曬 / 3 蜜處理 / 空白鍵 暫停（只凍結預覽，辨識不受影響）/ s 存圖 / q 離開。
+    """終端機按鍵：1 水洗 / 2 日曬 / 3 蜜處理 / 空白鍵 暫停（畫面凍結、停止偵測，收到 Arduino 的拍照通知也不辨識、不回覆）/ s 存圖 / q 離開。
 
     模型是共用的，切換時換掉 model 即可；辨識執行緒每顆豆子都會重新讀取目前的模型。
     網頁介面還可以在每種處理法的多個模型之間切換（select_model），各模型的統計分開累計。
@@ -414,7 +418,8 @@ class Controls:
             self.paused = not self.paused
             self.frozen = self.vision.annotated() if self.paused else None
             self.frozen_tag = self.tag()
-            print("暫停（畫面凍結）" if self.paused else "繼續")
+            self.vision.paused = self.paused
+            print("暫停（停止偵測與辨識，Arduino 的拍照通知會被忽略）" if self.paused else "繼續")
         elif key == "s":
             frame = self.frame()
             if frame is None:
@@ -593,7 +598,10 @@ def main():
                 bean_id = parse_request(line)
 
                 if bean_id is not None:
-                    capture(bean_id, time.monotonic())
+                    if controls.paused:
+                        print("暫停中，忽略拍照通知 S,{}（沒有辨識、也沒有回覆 Arduino）".format(bean_id))
+                    else:
+                        capture(bean_id, time.monotonic())
                 elif line.startswith("ERR,"):
                     print("Arduino 回報：{}".format(line))
                 elif line:
