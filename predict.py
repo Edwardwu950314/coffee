@@ -12,6 +12,7 @@ from PIL import Image
 from dataset import PROJECT_ROOT, build_transform, list_images
 from model import load_checkpoint
 from prepare_dataset import crop_bean
+from remove_background import whiten_background
 from variants import VARIANT_LABELS, VARIANT_SHORT, VARIANT_TAGS, list_variants  # noqa: F401（web_app 也從這裡 import）
 
 METHODS = ("water", "sun", "honey")  # 水洗 / 日曬 / 蜜處理
@@ -26,7 +27,7 @@ def model_path_for(method):
 class Predictor:
     """依處理法載入對應模型。切換處理法就是換一個 Predictor（或呼叫 Predictor(method)）。"""
 
-    def __init__(self, method="water", model_path=None, device=None):
+    def __init__(self, method="water", model_path=None, device=None, remove_bg=None):
         self.method = method
         self.device = torch.device(device or ("cuda" if torch.cuda.is_available() else "cpu"))
         path = Path(model_path) if model_path else model_path_for(method)
@@ -34,6 +35,8 @@ class Predictor:
             raise FileNotFoundError(f"No model for '{method}' at {path}. Train it with: python train.py --method {method}")
         self.model, self.class_names, image_size = load_checkpoint(path, self.device)
         self.model_path = path
+        # 用去背資料訓練的模型（資料夾名稱以 _nobg 結尾）推論前也要去背，否則輸入和訓練時長得不一樣
+        self.remove_bg = path.parent.name.endswith("_nobg") if remove_bg is None else remove_bg
         self.transform = build_transform(image_size, train=False)
 
     @torch.no_grad()
@@ -45,6 +48,8 @@ class Predictor:
         """
         if crop:
             images = [crop_bean(img.convert("RGB"), CROP_SIZE) for img in images]
+        if self.remove_bg:
+            images = [whiten_background(img) for img in images]
         bad_idx = self.class_names.index("bad")
         results = []
         for start in range(0, len(images), batch_size):
@@ -73,7 +78,7 @@ def main():
                         help="Image file(s) or folder (default: 5 random test-set images of the method, with results saved)")
     parser.add_argument("--model", type=Path, default=None, help="Override checkpoint path")
     parser.add_argument("--variant", default=None,
-                        help="Pick one of the models of this method (default / r18 / r18_dyn / convnext / convnext_dyn)")
+                        help="Pick one of the models of this method (convnext / convnext_dyn / convnext_light / convnext_nobg / convnext_dyn_nobg / convnext_light_nobg)")
     parser.add_argument("--save-dir", type=Path, default=None,
                         help="Save an annotated image (cropped bean + prediction) per input into this folder")
     parser.add_argument("--no-crop", action="store_true", help="Input is already a cropped bean image")

@@ -13,11 +13,20 @@ BENCHMARK_FILE = ROOT / "docs" / "model_eval.json"  # 離線測試成績（網�
 VARIANT_LABELS = {"default": "原始（部署中）", "r18": "ResNet18", "r18_dyn": "ResNet18＋動態增強",
                   "convnext": "ConvNeXt-Tiny", "convnext_dyn": "ConvNeXt-Tiny＋動態增強",
                   "convnext_light": "ConvNeXt-Tiny＋輕量增強",
-                  "convnextv2": "ConvNeXtV2-Base", "convnextv2_dyn": "ConvNeXtV2-Base＋動態增強"}
+                  "convnextv2": "ConvNeXtV2-Base", "convnextv2_dyn": "ConvNeXtV2-Base＋動態增強",
+                  "convnext_nobg": "ConvNeXt-Tiny（去背）", "convnext_dyn_nobg": "ConvNeXt-Tiny＋動態增強（去背）",
+                  "convnext_light_nobg": "ConvNeXt-Tiny＋輕量增強（去背）"}
 VARIANT_SHORT = {"default": "原始", "r18": "R18", "r18_dyn": "R18+動態", "convnext": "CNX", "convnext_dyn": "CNX+動態",
-                 "convnext_light": "CNX+輕量", "convnextv2": "CNXv2-B", "convnextv2_dyn": "CNXv2-B+動態"}
+                 "convnext_light": "CNX+輕量", "convnextv2": "CNXv2-B", "convnextv2_dyn": "CNXv2-B+動態",
+                 "convnext_nobg": "CNX去背", "convnext_dyn_nobg": "CNX+動態去背", "convnext_light_nobg": "CNX+輕量去背"}
 VARIANT_TAGS = {"default": "original", "r18": "r18", "r18_dyn": "r18+dyn", "convnext": "convnext", "convnext_dyn": "convnext+dyn",
-                "convnext_light": "convnext+light", "convnextv2": "cnxv2-base", "convnextv2_dyn": "cnxv2-base+dyn"}  # 標在畫面上用（cv2 畫不出中文）
+                "convnext_light": "convnext+light", "convnextv2": "cnxv2-base", "convnextv2_dyn": "cnxv2-base+dyn",
+                "convnext_nobg": "convnext+nobg", "convnext_dyn_nobg": "convnext+dyn+nobg",
+                "convnext_light_nobg": "convnext+light+nobg"}  # 標在畫面上用（cv2 畫不出中文）
+
+# 使用者介面（網頁、命令列 --variant）只列這 6 個 ConvNeXt-Tiny：原圖訓練 3 個 + 去背資料訓練 3 個。
+# 其他模型的權重仍留在 models/，只是不出現在選單；要再列出來就把代號加進這裡。
+UI_VARIANTS = ("convnext", "convnext_dyn", "convnext_light", "convnext_nobg", "convnext_dyn_nobg", "convnext_light_nobg")
 
 
 def list_variants(method):
@@ -28,6 +37,7 @@ def list_variants(method):
         found.append(("default", default))
     for path in sorted((ROOT / "models").glob("{}_*/best.pth".format(method))):
         found.append((path.parent.name[len(method) + 1:], path))
+    found = [item for item in found if item[0] in UI_VARIANTS]
     order = list(VARIANT_LABELS)
     return sorted(found, key=lambda item: (order.index(item[0]) if item[0] in order else len(order), item[0]))
 

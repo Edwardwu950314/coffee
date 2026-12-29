@@ -292,6 +292,7 @@ class Controls:
         self.model = model
         self.vision = vision
         self.link = link
+        self.feed_state, self.feed_msg = "", ""  # Arduino 回報的下料狀態（見 set_feed），網頁顯示用
         self.variants = {m: list_variants(m) for m in METHODS}  # {處理法: [(模型代號, 權重路徑), ...]}
         self.stats_by_key = {}      # {(處理法, 模型代號): Stats}，每個模型各自計數
         self._stats_lock = threading.Lock()
@@ -330,6 +331,18 @@ class Controls:
     def handle_key(self, key):
         self.handle(key)
 
+    def request_refeed(self):
+        """重新下料：送 R 給 Arduino（終端機按 r 與網頁按鈕共用）。是否有效由 Arduino 判斷。回傳是否送出。"""
+        if self.link and self.link.send("R\n"):
+            print("已送出 R，等待 Arduino 回覆")
+            return True
+        print("R 未送出：Arduino 沒有連線")
+        return False
+
+    def set_feed(self, state, msg):
+        """記下 Arduino 回報的下料狀態，網頁介面顯示用。state：ok / probing / stopped / resuming。"""
+        self.feed_state, self.feed_msg = state, msg
+
     def set_capture_label(self, label):
         if label not in (None, "good", "bad"):
             return False
@@ -358,6 +371,7 @@ class Controls:
             "threshold": self.threshold,
             "camera_ok": self.vision.annotated() is not None,
             "arduino_ok": bool(self.link and self.link.connected),
+            "feed": {"state": self.feed_state, "msg": self.feed_msg},
             "counts": {m: sum(s.total() for (mm, _), s in items if mm == m) for m in METHODS},
         }
 
@@ -430,12 +444,14 @@ class Controls:
                 print("saved", path)
         elif key in ("1", "2", "3"):
             self.select_model(METHODS[int(key) - 1])
+        elif key in ("r", "R"):
+            self.request_refeed()
 
     def run(self):
         """在背景執行緒讀鍵盤（不用按 Enter）；stdin 不是終端機時什麼都不做。"""
         if termios is None or not sys.stdin.isatty():
             return
-        print("按鍵：1 水洗 / 2 日曬 / 3 蜜處理 / 空白鍵 暫停 / s 存圖 / q 離開")
+        print("按鍵：1 水洗 / 2 日曬 / 3 蜜處理 / 空白鍵 暫停 / s 存圖 / r 重新下料 / q 離開")
         fd = sys.stdin.fileno()
         old = termios.tcgetattr(fd)
         try:
@@ -602,6 +618,24 @@ def main():
                         print("暫停中，忽略拍照通知 S,{}（沒有辨識、也沒有回覆 Arduino）".format(bean_id))
                     else:
                         capture(bean_id, time.monotonic())
+                elif line == "ERR,NO_BEAN_AT_D2":
+                    print("【下料暫停】D2 沒看到豆子，自動試推中")
+                    controls.set_feed("probing", "下料暫停：D2 沒看到豆子，自動試推中")
+                elif line == "ERR,FEED_STOPPED":
+                    print("【推板已停止】請檢查履帶、料斗、推板，排除後按 r 重新下料")
+                    controls.set_feed("stopped", "推板已停止：請檢查履帶、料斗、推板，排除後按「重新下料」")
+                elif line == "DBG,RESUME_OK":
+                    print("【下料】已接受 R，推板再推一趟")
+                    controls.set_feed("resuming", "已接受重新下料，推板再推一趟，等 D2 看到豆子")
+                elif line == "DBG,RESUME_IGNORED":
+                    print("【下料】推板沒有完全停止，R 無效")
+                    controls.set_feed(controls.feed_state, "推板沒有完全停止，重新下料無效（等出現「推板已停止」再按）")
+                elif line.startswith("DBG,FEED_RESUME,"):
+                    print("【下料】D2 看到豆子，恢復下料")
+                    controls.set_feed("ok", "D2 看到豆子，已恢復下料")
+                elif line.startswith("DBG,PROBE,"):
+                    print("【下料】自動試推第 {} 次".format(line.split(",")[2]))
+                    controls.set_feed("probing", "下料暫停：自動試推第 {} 次".format(line.split(",")[2]))
                 elif line.startswith("ERR,"):
                     print("Arduino 回報：{}".format(line))
                 elif line:

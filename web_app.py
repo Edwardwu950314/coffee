@@ -47,7 +47,7 @@ class BeanApp:
         self.benchmark, self.benchmark_info = load_benchmark()
         self.threshold = args.bad_threshold
         self.method = args.method
-        self.variant = args.variant if self._has_variant(args.method, args.variant) else "default"
+        self.variant = args.variant if self._has_variant(args.method, args.variant) else self._fallback(args.method)
         if self.variant != args.variant:
             print("找不到 {} 的模型 {}，改用 {}".format(args.method, args.variant, self.variant))
         self.loading = False
@@ -82,6 +82,10 @@ class BeanApp:
         threading.Thread(target=self._detect_loop, daemon=True).start()
 
     # ---- 模型與統計 ----
+    def _fallback(self, method):
+        """選單裡第一個模型（找不到指定的模型時改用）。"""
+        return self.variants[method][0][0] if self.variants[method] else "default"
+
     def _has_variant(self, method, variant):
         return any(key == variant for key, _ in self.variants[method])
 
@@ -223,7 +227,7 @@ class BeanApp:
         if variant is None:
             variant = self.variant
         if not self._has_variant(method, variant):
-            variant = "default"
+            variant = self._fallback(method)
         if (method, variant) == (self.method, self.variant) or not self._busy.acquire(blocking=False):
             return False
         self.loading = True
@@ -267,8 +271,8 @@ class BeanApp:
 def main():
     parser = argparse.ArgumentParser(description="咖啡豆辨識網頁版（不需要 Orin / Arduino）")
     parser.add_argument("--method", choices=METHODS, default="water", help="起始處理法")
-    parser.add_argument("--variant", default="default",
-                        help="起始模型：default（原始，部署中）/ r18 / r18_dyn / convnext / convnext_dyn；網頁上可以隨時切換")
+    parser.add_argument("--variant", default="convnext",
+                        help="起始模型：convnext / convnext_dyn / convnext_light / 以及去背版 convnext_nobg / convnext_dyn_nobg / convnext_light_nobg；網頁上可以隨時切換")
     parser.add_argument("--source", default="http://192.168.1.146:8080/video",
                         help="電腦 webcam 編號（0, 1, ...）、手機串流網址，或影片檔路徑")
     parser.add_argument("--rotate", type=int, choices=(0, 90, 180, 270), default=0, help="畫面順時針旋轉幾度")

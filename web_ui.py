@@ -348,6 +348,13 @@ def _make_handler(app):
                 app.handle_key(" ")
             elif path == "/api/save":
                 app.handle_key("s")
+            elif path == "/api/refeed":
+                # 重新下料（只有 Orin 版有）：等同終端機按 r，是否有效由 Arduino 判斷，結果顯示在 state 的 feed
+                request = getattr(app, "request_refeed", None)
+                if request is None:
+                    return self._json({"ok": False, "error": "not supported"}, 400)
+                if not request():
+                    return self._json({"ok": False, "error": "Arduino 沒有連線"}, 409)
             elif path == "/api/reset":
                 # 電腦版（web_app）還要一併重建追蹤器讓編號歸零；Orin 版的編號由 Arduino 決定，只清統計
                 (getattr(app, "reset", None) or app.stats.reset)()
@@ -470,6 +477,10 @@ header h1{margin:0;font-size:20px;font-weight:700;letter-spacing:.05em;flex:1;mi
 .light{display:flex;align-items:center;gap:6px;font-size:14px;color:var(--muted)}
 .dot{width:12px;height:12px;border-radius:50%;background:var(--bad)}
 .dot.on{background:var(--good)} .dot.wait{background:var(--warn)}
+.feed{margin-top:10px;padding:8px 12px;border-radius:10px;border:1px solid var(--line);background:var(--panel2);font-size:14px}
+.feed.ok{border-color:var(--good)} .feed.probing,.feed.resuming{border-color:var(--warn);color:var(--warn)}
+.feed.stopped{border-color:var(--bad);color:var(--bad);font-weight:700}
+button.alert{border-color:var(--bad);color:var(--bad);font-weight:700}
 main{display:grid;grid-template-columns:minmax(0,3fr) minmax(300px,2fr);gap:16px;padding:16px}
 @media(max-width:900px){main{grid-template-columns:1fr}}
 .panel{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:14px}
@@ -611,7 +622,9 @@ tr.cur td{background:rgba(200,145,90,.2)}
         <button id="b-pause">⏸ 暫停</button>
         <button id="b-save">📷 存圖</button>
         <button id="b-reset">↺ 重置計數</button>
+        <button id="b-refeed" style="display:none">🔄 重新下料</button>
       </div>
+      <div class="feed" id="feed" style="display:none"></div>
       <div class="hint">暫停會凍結畫面並停止偵測與辨識；Orin 版暫停中收到 Arduino 的拍照通知會忽略（不辨識、不回覆、不計數）。</div>
     </section>
   </div>
@@ -640,7 +653,7 @@ $("split").checked = localStorage.getItem("splitModels") === "1";
 function splitText(){ $("split-t").textContent = $("split").checked ? "各模型分開統計（只顯示目前模型）" : "同處理法的各模型合併顯示（紀錄上會標模型）"; }
 splitText();
 $("split").onchange = () => { localStorage.setItem("splitModels", $("split").checked ? "1" : "0"); splitText(); lastSeq = ""; };
-let thDragging = false, lastSeq = "", fails = 0, curMethod = "", modelSig = "", variantShort = {}, sumTimer = null, sumLast = "";
+let lastFeed = null, paused = false, thDragging = false, lastSeq = "", fails = 0, curMethod = "", modelSig = "", variantShort = {}, sumTimer = null, sumLast = "";
 
 function toast(msg){ const t=$("toast"); t.textContent=msg; t.classList.add("show"); clearTimeout(toast.h); toast.h=setTimeout(()=>t.classList.remove("show"),1800); }
 async function post(path, body){
@@ -705,6 +718,12 @@ function render(s){
   }
   $("stat-m").textContent = merged() ? mname + "　全部模型合計" : fullName;
   $("b-pause").textContent = s.paused ? "▶ 繼續" : "⏸ 暫停";
+  const feed = s.feed; lastFeed = feed; paused = !!s.paused;  // 只有 Orin 版有：Arduino 回報的下料狀態
+  $("b-refeed").style.display = feed ? "" : "none";
+  $("b-refeed").disabled = !s.arduino_ok;
+  $("b-refeed").classList.toggle("alert", !!feed && feed.state === "stopped");
+  $("feed").style.display = feed && feed.msg ? "" : "none";
+  if(feed){ $("feed").className = "feed " + feed.state; $("feed").textContent = feed.msg; }
   if(!thDragging){ $("th").value = s.threshold; $("th-v").textContent = s.threshold.toFixed(2); }
 
   const top = s.method + ":" + (merged() ? "*" : (s.variant || "")) + ":" + (st.recent.length ? st.recent[0].seq : 0);  // 換處理法 / 模型時紀錄也要重畫
@@ -785,6 +804,14 @@ document.addEventListener("keydown", e => { if(e.key === "Escape" && $("sum").cl
 document.querySelectorAll("[data-m]").forEach(b=> b.onclick = async ()=>{ await post("/api/method",{method:b.dataset.m}); toast("切換到 " + NAMES[b.dataset.m]); });
 document.querySelectorAll("[data-c]").forEach(b => b.onclick = async () => { if(await post("/api/capture", {label: b.dataset.c})) toast("存圖：" + b.textContent); });
 $("b-pause").onclick = ()=> post("/api/pause");
+$("b-refeed").onclick = async ()=>{
+  const f = lastFeed;
+  if(!f || f.state !== "stopped"){
+    if(!confirm("推板還沒完全停止（出現「推板已停止」才有效），現在按會被 Arduino 忽略。\n履帶沒轉時每按一次還會多落 1 顆豆子。仍要送出嗎？")) return;
+  }
+  if(paused && !confirm("辨識目前是暫停的，恢復下料後豆子會因為沒有辨識結果全部進壞豆區。仍要送出嗎？")) return;
+  toast(await post("/api/refeed") ? "已送出重新下料，等待 Arduino 回覆" : "未送出：Arduino 沒有連線");
+};
 $("b-save").onclick = async ()=>{ if(await post("/api/save")) toast("已存圖到主機"); };
 $("b-reset").onclick = async ()=>{ if(confirm("確定要把「" + $("stat-m").textContent + "」的計數歸零嗎？（其他處理法不受影響）")){ await post("/api/reset", {all: merged()}); lastSeq=""; toast("已重置 " + (NAMES[curMethod]||curMethod)); } };
 $("th").oninput = e=>{ thDragging = true; $("th-v").textContent = (+e.target.value).toFixed(2); };
