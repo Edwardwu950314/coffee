@@ -108,7 +108,7 @@ python web_app.py --lan                             # 同網路的手機 / 筆�
 
 Orin 版（`bean_classifier.py`）啟動時也會開同一個網頁介面（`WEB_ENABLED` / `WEB_PORT`），同樣可以挑模型、看統整，
 畫面左上角也會標出模型；起始模型用檔案開頭的 `VARIANT` 設定。介面程式在 `web_ui.py`，模型清單在 `variants.py`。
-新訓練的模型資料夾（`models/<method>_r18/` 等）和 `docs/model_eval.json` 要自己複製到 Orin 上，沒有的話選單只會出現原始模型、統整不顯示離線成績。
+新訓練的模型資料夾（`models/<method>_r18/` 等）和 `docs/model_eval.json` 要自己複製到 Orin 上，沒有的話選單不會出現該模型、統整不顯示離線成績。
 
 ## 新增日曬 / 蜜處理
 

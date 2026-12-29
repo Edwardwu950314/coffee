@@ -28,6 +28,7 @@ except ImportError:  # 沒有終端機鍵盤輸入（例如 Windows）就不啟�
 from dataset import PROJECT_ROOT, build_transform
 from model import load_checkpoint
 from beans import Tracker, crop_square, draw_banner, find_beans
+from remove_background import whiten_background
 from variants import VARIANT_LABELS, VARIANT_TAGS, list_variants, load_benchmark
 from web_ui import Stats, build_summary, save_session_report, start_web_ui, variants_state
 
@@ -62,11 +63,11 @@ SHOW_PREVIEW = True
 if sys.platform != "win32":
     os.environ.setdefault("DISPLAY", ":0")
 
-# 模型：水洗 water / 日曬 sun / 蜜處理 honey，預設模型放在 models/<method>/best.pth。
+# 模型：水洗 water / 日曬 sun / 蜜處理 honey，模型放在 models/<method>_<模型代號>/best.pth。
 METHOD = "water"
-# 同一種處理法可以有多個模型：預設（原始）是 "default"，其他放在 models/<method>_<名稱>/best.pth（r18 / r18_dyn / convnext / convnext_dyn）。
+# 可選的模型見 variants.py 的 UI_VARIANTS：convnext / convnext_dyn / convnext_light，以及去背版（代號結尾 _nobg，推論前會先去背）。
 # 這裡是起始模型，之後可以在網頁介面隨時切換。
-VARIANT = "default"
+VARIANT = "convnext"
 # 壞豆機率 >= 這個值就判 BAD。調低 = 寧可錯殺也不漏抓壞豆。
 BAD_THRESHOLD = 0.5
 # 要與 prepare_dataset.py 的 --size 相同（訓練時裁出的豆子小圖大小）。
@@ -179,12 +180,15 @@ class BeanModel:
         self.model, self.class_names, image_size = load_checkpoint(path, self.device, half=self.half)
         self.transform = build_transform(image_size, train=False)
         self.bad_index = self.class_names.index("bad")
+        self.remove_bg = variant.endswith("_nobg")  # 去背資料訓練的模型，輸入也要先去背
         self.on_latency = None  # 每次推論完呼叫 on_latency(毫秒)，網頁統整用來算平均推論時間
 
     @torch.no_grad()
     def p_bad(self, image):
         """image 是已經裁成方形的單顆豆子（PIL），回傳它是壞豆的機率。"""
         started = time.perf_counter()
+        if self.remove_bg:
+            image = whiten_background(image)
         x = self.transform(image).unsqueeze(0).to(self.device)
         if self.half:
             x = x.half()
@@ -382,13 +386,13 @@ class Controls:
         return build_summary(items, (self.model.method, self.model.variant), self.started, METHODS, self.benchmark, self.benchmark_info)
 
     def select_model(self, method, variant=None):
-        """切換處理法 / 模型。variant 省略就沿用目前的模型代號（目前處理法沒有它就用 default）。回傳是否真的切換了。"""
+        """切換處理法 / 模型。variant 省略就沿用目前的模型代號（目前處理法沒有它就用選單第一個）。回傳是否真的切換了。"""
         if method not in METHODS:
             return False
         if variant is None:
             variant = self.model.variant
         if not any(key == variant for key, _ in self.variants[method]):
-            variant = "default"
+            variant = self.variants[method][0][0] if self.variants[method] else "default"
         if (method, variant) == (self.model.method, self.model.variant) or not self._load_lock.acquire(False):
             return False
         self.loading = True
